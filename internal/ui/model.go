@@ -38,6 +38,7 @@ type Model struct {
 	imgRenderer   *image.ImageRenderer
 	slideRenderer *renderer.SlideRenderer
 	watcher       *watcher.FileWatcher
+	watchCh       chan struct{}
 }
 
 // Config provides initial configuration options for the presentation.
@@ -95,20 +96,26 @@ func NewModel(cfg Config) (*Model, error) {
 // Init initializes the model and starts the file watcher.
 func (m *Model) Init() tea.Cmd {
 	if m.watcher != nil {
-		// Forward watcher events to Bubble Tea via a channel
-		return func() tea.Msg {
-			events := make(chan struct{}, 1)
-			_ = m.watcher.Start(func() {
-				select {
-				case events <- struct{}{}:
-				default:
-				}
-			})
-			<-events
-			return FileChangedMsg{}
-		}
+		m.watchCh = make(chan struct{}, 5)
+		_ = m.watcher.Start(func() {
+			select {
+			case m.watchCh <- struct{}{}:
+			default:
+			}
+		})
+		return m.waitForFileChange()
 	}
 	return nil
+}
+
+func (m *Model) waitForFileChange() tea.Cmd {
+	return func() tea.Msg {
+		if m.watchCh == nil {
+			return nil
+		}
+		<-m.watchCh
+		return FileChangedMsg{}
+	}
 }
 
 // Update handles incoming messages and events.
@@ -122,15 +129,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case FileChangedMsg:
 		m.reloadFile()
 		m.reloadIndicator = "⚡ RELOADED"
-		// Continue listening for subsequent file changes
-		listenNext := func() tea.Msg {
-			time.Sleep(200 * time.Millisecond)
-			return nil
-		}
 		clearCmd := tea.Tick(2*time.Second, func(t time.Time) tea.Msg {
 			return ClearReloadMsg{}
 		})
-		return m, tea.Batch(listenNext, clearCmd)
+		return m, tea.Batch(m.waitForFileChange(), clearCmd)
 
 	case ClearReloadMsg:
 		m.reloadIndicator = ""
@@ -321,21 +323,37 @@ func (m *Model) renderStatusBar(pal theme.Palette) string {
 		Foreground(lipgloss.Color(pal.Muted)).
 		Render(fmt.Sprintf(" %s (%s)", baseName, themeName))
 
-	// Center indicator
+	// Center indicator: live badge or reloaded
 	centerText := "● LIVE"
 	centerStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#4CAF50"))
 	if m.reloadIndicator != "" {
 		centerText = m.reloadIndicator
 		centerStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#FFD54F")).Bold(true)
 	}
-	centerBadge := centerStyle.Render(centerText)
+
+	// Dot progress indicator e.g. "● ● ○ ○"
+	dots := ""
+	total := len(m.slides)
+	if total <= 15 {
+		var dotArr []string
+		for i := 0; i < total; i++ {
+			if i == m.currentIndex {
+				dotArr = append(dotArr, "●")
+			} else {
+				dotArr = append(dotArr, "○")
+			}
+		}
+		dots = "   " + strings.Join(dotArr, " ")
+	}
+
+	centerBadge := centerStyle.Render(centerText) + lipgloss.NewStyle().Foreground(lipgloss.Color(pal.Muted)).Render(dots)
 
 	// Right indicator: slide numbers and percentage
 	pct := int(float64(m.currentIndex+1) / float64(len(m.slides)) * 100)
 	pageInfo := lipgloss.NewStyle().
 		Foreground(lipgloss.Color(pal.Primary)).
 		Bold(true).
-		Render(fmt.Sprintf("Slide %d/%d (%d%%) [?] Help ", m.currentIndex+1, len(m.slides), pct))
+		Render(fmt.Sprintf("%d/%d (%d%%) [?] Help ", m.currentIndex+1, len(m.slides), pct))
 
 	// Layout status bar across terminal width
 	leftW := lipgloss.Width(fileInfo)
@@ -362,12 +380,43 @@ func (m *Model) renderStatusBar(pal theme.Palette) string {
 }
 
 func overlayCenter(screenW, screenH int, background, modal string) string {
-	// Place modal centered
-	return lipgloss.Place(
-		screenW,
-		screenH,
-		lipgloss.Center,
-		lipgloss.Center,
-		modal,
-	)
+	bgLines := strings.Split(background, "\n")
+	modalLines := strings.Split(modal, "\n")
+	if len(modalLines) == 0 {
+		return background
+	}
+
+	modalH := len(modalLines)
+	modalW := lipgloss.Width(modalLines[0])
+	startY := (screenH - modalH) / 2
+	startX := (screenW - modalW) / 2
+	if startY < 0 {
+		startY = 0
+	}
+	if startX < 0 {
+		startX = 0
+	}
+
+	out := make([]string, len(bgLines))
+	stageBg := "\x1b[48;2;15;17;23m"
+	reset := "\x1b[0m"
+
+	for y := 0; y < len(bgLines); y++ {
+		if y >= startY && y < startY+modalH {
+			mLine := modalLines[y-startY]
+			left := ""
+			if startX > 0 {
+				left = strings.Repeat(" ", startX)
+			}
+			rightW := screenW - startX - modalW
+			right := ""
+			if rightW > 0 {
+				right = strings.Repeat(" ", rightW)
+			}
+			out[y] = stageBg + left + reset + mLine + stageBg + right + reset
+		} else {
+			out[y] = bgLines[y]
+		}
+	}
+	return strings.Join(out, "\n")
 }

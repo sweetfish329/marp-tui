@@ -53,10 +53,13 @@ func RenderOverviewModal(slides []*parser.Slide, currentIdx int, selectedIdx int
 		modalH = 8
 	}
 
+	modalBg := "#161922"
+	modalFg := "#ECEFF4"
+
 	headerStyle := lipgloss.NewStyle().
 		Bold(true).
 		Foreground(lipgloss.Color(pal.Primary)).
-		Background(lipgloss.Color(pal.CodeBg)).
+		Background(lipgloss.Color("#1F2430")).
 		Padding(0, 1).
 		Width(modalW - 4).
 		Align(lipgloss.Center)
@@ -93,7 +96,7 @@ func RenderOverviewModal(slides []*parser.Slide, currentIdx int, selectedIdx int
 		if i == selectedIdx {
 			itemStyle = itemStyle.
 				Background(lipgloss.Color(pal.Primary)).
-				Foreground(lipgloss.Color(pal.Background)).
+				Foreground(lipgloss.Color("#FFFFFF")).
 				Bold(true)
 		} else if i == currentIdx {
 			itemStyle = itemStyle.
@@ -101,7 +104,7 @@ func RenderOverviewModal(slides []*parser.Slide, currentIdx int, selectedIdx int
 				Bold(true)
 		} else {
 			itemStyle = itemStyle.
-				Foreground(lipgloss.Color(pal.Foreground))
+				Foreground(lipgloss.Color(modalFg))
 		}
 
 		listSb.WriteString(itemStyle.Render(itemText))
@@ -115,7 +118,7 @@ func RenderOverviewModal(slides []*parser.Slide, currentIdx int, selectedIdx int
 	modalStyle := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color(pal.Primary)).
-		Background(lipgloss.Color(pal.Background)).
+		Background(lipgloss.Color(modalBg)).
 		Padding(1, 1).
 		Width(modalW).
 		Height(modalH)
@@ -138,7 +141,7 @@ func RenderHelpModal(width, height int, pal theme.Palette) string {
 	headerStyle := lipgloss.NewStyle().
 		Bold(true).
 		Foreground(lipgloss.Color(pal.Primary)).
-		Background(lipgloss.Color(pal.CodeBg)).
+		Background(lipgloss.Color("#1F2430")).
 		Padding(0, 1).
 		Width(modalW - 4).
 		Align(lipgloss.Center)
@@ -152,7 +155,7 @@ func RenderHelpModal(width, height int, pal theme.Palette) string {
 		Width(24)
 
 	descStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color(pal.Foreground))
+		Foreground(lipgloss.Color("#ECEFF4"))
 
 	for _, item := range DefaultKeyHelp {
 		line := keyStyle.Render(item.Key) + " " + descStyle.Render(item.Desc)
@@ -164,7 +167,7 @@ func RenderHelpModal(width, height int, pal theme.Palette) string {
 	modalStyle := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color(pal.Primary)).
-		Background(lipgloss.Color(pal.Background)).
+		Background(lipgloss.Color("#161922")).
 		Padding(1, 1).
 		Width(modalW)
 

@@ -128,6 +128,103 @@ func (r *ImageRenderer) Render(imgURL string, maxCellsW, maxCellsH int, bgHex st
 	return rendered, nil
 }
 
+// RenderCover renders an image cropped to completely fill the target area (Cover mode).
+func (r *ImageRenderer) RenderCover(imgURL string, targetCellsW, targetCellsH int, bgHex string) (string, error) {
+	if targetCellsW <= 0 || targetCellsH <= 0 {
+		return "", nil
+	}
+
+	r.mu.RLock()
+	proto := r.protocol
+	cacheKey := fmt.Sprintf("cover:%s:%d:%d:%s:%s", imgURL, targetCellsW, targetCellsH, bgHex, proto)
+	if cached, ok := r.cache[cacheKey]; ok {
+		r.mu.RUnlock()
+		return cached, nil
+	}
+	r.mu.RUnlock()
+
+	img, err := r.loadImage(imgURL)
+	if err != nil {
+		placeholder := r.renderPlaceholder(imgURL, targetCellsW, targetCellsH, err.Error())
+		return placeholder, err
+	}
+
+	var rendered string
+	switch proto {
+	case ProtocolKitty:
+		rendered = r.renderKitty(img, targetCellsW, targetCellsH)
+	case ProtocolITerm2:
+		rendered = r.renderITerm2(img, targetCellsW, targetCellsH)
+	case ProtocolSixel:
+		rendered = r.renderSixel(img, targetCellsW, targetCellsH, bgHex)
+	default:
+		rendered = r.renderHalfBlockCover(img, targetCellsW, targetCellsH, bgHex)
+	}
+
+	r.mu.Lock()
+	r.cache[cacheKey] = rendered
+	r.mu.Unlock()
+
+	return rendered, nil
+}
+
+func (r *ImageRenderer) renderHalfBlockCover(img image.Image, targetCellsW, targetCellsH int, bgHex string) string {
+	bounds := img.Bounds()
+	srcW := bounds.Dx()
+	srcH := bounds.Dy()
+	if srcW == 0 || srcH == 0 || targetCellsW <= 0 || targetCellsH <= 0 {
+		return ""
+	}
+	bgCol := parseHex(bgHex)
+
+	targetW := targetCellsW
+	targetH := targetCellsH * 2
+
+	scaleW := float64(targetW) / float64(srcW)
+	scaleH := float64(targetH) / float64(srcH)
+	scale := scaleW
+	if scaleH > scaleW {
+		scale = scaleH
+	}
+
+	newW := int(float64(srcW) * scale)
+	newH := int(float64(srcH) * scale)
+	if newW < targetW {
+		newW = targetW
+	}
+	if newH < targetH {
+		newH = targetH
+	}
+	if newH%2 != 0 {
+		newH++
+	}
+
+	scaled := image.NewRGBA(image.Rect(0, 0, newW, newH))
+	draw.CatmullRom.Scale(scaled, scaled.Bounds(), img, bounds, draw.Over, nil)
+
+	cropX := (newW - targetW) / 2
+	cropY := (newH - targetH) / 2
+
+	var sb strings.Builder
+	for y := 0; y < targetH; y += 2 {
+		for x := 0; x < targetW; x++ {
+			cTop := scaled.At(cropX+x, cropY+y)
+			cBottom := scaled.At(cropX+x, cropY+y+1)
+
+			topR, topG, topB := blendAlpha(cTop, bgCol)
+			botR, botG, botB := blendAlpha(cBottom, bgCol)
+
+			sb.WriteString(fmt.Sprintf("\x1b[38;2;%d;%d;%dm\x1b[48;2;%d;%d;%dm▀", topR, topG, topB, botR, botG, botB))
+		}
+		sb.WriteString("\x1b[0m")
+		if y+2 < targetH {
+			sb.WriteString("\n")
+		}
+	}
+	sb.WriteString("\x1b[0m")
+	return sb.String()
+}
+
 func (r *ImageRenderer) loadImage(pathOrURL string) (image.Image, error) {
 	r.mu.RLock()
 	if cached, ok := r.imgCache[pathOrURL]; ok {

@@ -53,3 +53,32 @@ Here is a paragraph with **bold** text and ` + "`code`" + `.
 		t.Errorf("rendered output should contain page number")
 	}
 }
+
+func TestRenderSlideSplitBg(t *testing.T) {
+	doc := `---
+marp: true
+theme: default
+---
+# Split Slide
+
+![bg right:40%](hero.png)
+
+This is the left side text content.
+`
+	p := parser.NewMarpParser()
+	slides, err := p.Parse(doc)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+
+	imgR := image.NewImageRenderer("", image.ProtocolHalfBlock)
+	sr := NewSlideRenderer(imgR)
+
+	rendered := sr.RenderSlide(slides[0], 1, 100, 30, false, "")
+	if !strings.Contains(rendered, "Split Slide") {
+		t.Errorf("rendered output should contain title")
+	}
+	if !strings.Contains(rendered, "left side text") {
+		t.Errorf("rendered output should contain body text")
+	}
+}

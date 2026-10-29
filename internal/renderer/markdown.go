@@ -85,7 +85,9 @@ func (r *MarkdownRenderer) renderHeading(h *ast.Heading) string {
 	case 1:
 		if r.isLead {
 			// Hero title for lead slide: centered, bold, double decorative rule
-			rule := lipgloss.NewStyle().Foreground(lipgloss.Color(r.palette.Primary)).Render(strings.Repeat("═", min(r.width, 36)))
+			rule := lipgloss.NewStyle().
+				Foreground(lipgloss.Color(r.palette.Primary)).
+				Render(strings.Repeat("━", min(r.width, 40)))
 			titleStyle := lipgloss.NewStyle().
 				Foreground(lipgloss.Color(r.palette.Primary)).
 				Bold(true).
@@ -97,14 +99,15 @@ func (r *MarkdownRenderer) renderHeading(h *ast.Heading) string {
 		titleStyle := lipgloss.NewStyle().
 			Foreground(lipgloss.Color(r.palette.Primary)).
 			Bold(true)
+		barLen := min(r.width, max(len(text)+4, 24))
 		underline := lipgloss.NewStyle().
 			Foreground(lipgloss.Color(r.palette.Primary)).
-			Render(strings.Repeat("━", min(r.width, max(len(text)+4, 20))))
+			Render(strings.Repeat("━", barLen))
 		return titleStyle.Render(text) + "\n" + underline
 
 	case 2:
 		// H2: Pillar bar + bold secondary accent
-		bar := lipgloss.NewStyle().Foreground(lipgloss.Color(r.palette.Secondary)).Render("▌ ")
+		bar := lipgloss.NewStyle().Foreground(lipgloss.Color(r.palette.Secondary)).Render("▎ ")
 		titleStyle := lipgloss.NewStyle().
 			Foreground(lipgloss.Color(r.palette.Secondary)).
 			Bold(true)
@@ -114,13 +117,13 @@ func (r *MarkdownRenderer) renderHeading(h *ast.Heading) string {
 		return lipgloss.NewStyle().
 			Foreground(lipgloss.Color(r.palette.Foreground)).
 			Bold(true).
-			Render("◆ " + text)
+			Render(text)
 
 	default:
 		return lipgloss.NewStyle().
 			Foreground(lipgloss.Color(r.palette.Muted)).
 			Bold(true).
-			Render("• " + text)
+			Render(text)
 	}
 }
 
@@ -163,12 +166,12 @@ func (r *MarkdownRenderer) renderFencedCodeBlock(n *ast.FencedCodeBlock) string 
 		langBadge = lipgloss.NewStyle().
 			Foreground(lipgloss.Color(r.palette.Secondary)).
 			Bold(true).
-			Render(fmt.Sprintf("[ %s ]", strings.ToUpper(lang)))
+			Render(fmt.Sprintf("%s", strings.ToLower(lang)))
 	}
-	headerDots := lipgloss.NewStyle().Foreground(lipgloss.Color(r.palette.Muted)).Render("● ● ● ")
+	headerDots := lipgloss.NewStyle().Foreground(lipgloss.Color(r.palette.Muted)).Render("● ● ●  ")
 	headerBar := headerDots + langBadge
 
-	blockWidth := min(r.width-4, 90)
+	blockWidth := min(r.width-2, 90)
 	if blockWidth < 20 {
 		blockWidth = 20
 	}
@@ -195,7 +198,7 @@ func (r *MarkdownRenderer) renderCodeBlock(n *ast.CodeBlock) string {
 		BorderForeground(lipgloss.Color(r.palette.CodeBorder)).
 		Background(lipgloss.Color(r.palette.CodeBg)).
 		Padding(0, 1).
-		Width(min(r.width-4, 80))
+		Width(min(r.width-2, 80))
 	return cardStyle.Render(strings.TrimRight(codeBuf.String(), "\n"))
 }
 
@@ -211,7 +214,7 @@ func (r *MarkdownRenderer) renderBlockquote(b *ast.Blockquote) string {
 	content := strings.TrimRight(inner.String(), "\n")
 
 	quoteStyle := lipgloss.NewStyle().
-		Border(lipgloss.Border{Left: "┃"}, false, false, false, true).
+		Border(lipgloss.Border{Left: "▎ "}, false, false, false, true).
 		BorderForeground(lipgloss.Color(r.palette.BlockquoteBorder)).
 		Background(lipgloss.Color(r.palette.BlockquoteBg)).
 		Foreground(lipgloss.Color(r.palette.Foreground)).
@@ -230,15 +233,15 @@ func (r *MarkdownRenderer) renderList(l *ast.List) string {
 	idx := 1
 	for child := l.FirstChild(); child != nil; child = child.NextSibling() {
 		if li, ok := child.(*ast.ListItem); ok {
-			bullet := "● "
+			bullet := "• "
 			if l.IsOrdered() {
 				bullet = fmt.Sprintf("%d. ", idx)
 				idx++
 			} else {
 				if r.listDepth == 2 {
-					bullet = "◦ "
+					bullet = "– "
 				} else if r.listDepth >= 3 {
-					bullet = "▪ "
+					bullet = "· "
 				}
 			}
 

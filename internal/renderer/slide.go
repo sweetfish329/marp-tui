@@ -36,6 +36,18 @@ func (sr *SlideRenderer) RenderSlide(slide *parser.Slide, totalPages int, termW,
 	isLead := slide.Directives.HasClass("lead")
 	isUncover := strings.EqualFold(slide.Directives.Theme, "uncover")
 
+	bgRGBA, err := theme.ParseHexColor(pal.Background)
+	if err != nil {
+		bgRGBA = color.RGBA{R: 255, G: 255, B: 255, A: 255}
+	}
+	fgRGBA, err := theme.ParseHexColor(pal.Foreground)
+	if err != nil {
+		fgRGBA = color.RGBA{R: 36, G: 41, B: 47, A: 255}
+	}
+
+	slideBgAnsi := fmt.Sprintf("\x1b[48;2;%d;%d;%dm", bgRGBA.R, bgRGBA.G, bgRGBA.B)
+	slideFgAnsi := fmt.Sprintf("\x1b[38;2;%d;%d;%dm", fgRGBA.R, fgRGBA.G, fgRGBA.B)
+
 	// Calculate slide dimensions
 	var slideW, slideH int
 	if fullScreen {
@@ -52,7 +64,6 @@ func (sr *SlideRenderer) RenderSlide(slide *parser.Slide, totalPages int, termW,
 			availH = 12
 		}
 
-		// Calculate 16:9 staging box
 		targetH := availH
 		targetW := int(float64(targetH) * 3.2)
 		if targetW > availW {
@@ -69,78 +80,34 @@ func (sr *SlideRenderer) RenderSlide(slide *parser.Slide, totalPages int, termW,
 		}
 	}
 
-	// Inner padding & available space
-	innerW := slideW - 4
-	innerH := slideH - 2
-	if innerW < 20 {
-		innerW = 20
-	}
-	if innerH < 8 {
-		innerH = 8
+	// Initialize slide lines
+	slideRows := make([]string, slideH)
+
+	padX := 6
+	if slideW < 70 {
+		padX = 3
 	}
 
-	// Check for Split Background Image (e.g. ![bg right:40%])
-	var splitImg *parser.BgImage
-	for i := range slide.BgImages {
-		if slide.BgImages[i].Position == parser.BgPositionRight || slide.BgImages[i].Position == parser.BgPositionLeft {
-			splitImg = &slide.BgImages[i]
-			break
-		}
-	}
-
-	var textW int
-	var imgW int
-	if splitImg != nil {
-		pct := splitImg.SplitPct
-		if pct <= 0 || pct >= 100 {
-			pct = 50
-		}
-		imgW = (innerW * pct) / 100
-		textW = innerW - imgW - 2
+	// Top row: subtle accent bar if not fullscreen
+	if !fullScreen {
+		slideRows[0] = lipgloss.NewStyle().
+			Foreground(lipgloss.Color(pal.Primary)).
+			Render(strings.Repeat("▀", slideW))
 	} else {
-		textW = innerW
+		slideRows[0] = ""
 	}
 
-	// Render Markdown Body
-	mdRenderer := NewMarkdownRenderer(pal, sr.imgRenderer, textW, isLead)
-	bodyText := mdRenderer.RenderNode(slide.AST, slide.Source)
-
-	// Combine body with split background image if present
-	var mainContent string
-	if splitImg != nil {
-		imgHeight := innerH - 2
-		if imgHeight < 4 {
-			imgHeight = 4
-		}
-		renderedImg, _ := sr.imgRenderer.Render(splitImg.URL, imgW, imgHeight, pal.Background)
-		imgBlock := lipgloss.NewStyle().
-			Width(imgW).
-			Height(imgHeight).
-			Align(lipgloss.Center, lipgloss.Center).
-			Render(renderedImg)
-
-		textBlock := lipgloss.NewStyle().
-			Width(textW).
-			Render(bodyText)
-
-		if splitImg.Position == parser.BgPositionLeft {
-			mainContent = lipgloss.JoinHorizontal(lipgloss.Center, imgBlock, "  ", textBlock)
-		} else {
-			mainContent = lipgloss.JoinHorizontal(lipgloss.Center, textBlock, "  ", imgBlock)
-		}
-	} else {
-		mainContent = bodyText
-	}
-
-	// Header bar
-	headerStr := ""
+	// Header row at row 1
 	if slide.Directives.Header != "" && !isLead {
-		headerStr = lipgloss.NewStyle().
+		headerText := lipgloss.NewStyle().
 			Foreground(lipgloss.Color(pal.Muted)).
 			Render(slide.Directives.Header)
+		slideRows[1] = strings.Repeat(" ", padX) + headerText
+	} else {
+		slideRows[1] = ""
 	}
 
-	// Footer bar & page number
+	// Footer row at row slideH - 2
 	footerLeft := ""
 	if slide.Directives.Footer != "" && !isLead {
 		footerLeft = lipgloss.NewStyle().
@@ -157,108 +124,195 @@ func (sr *SlideRenderer) RenderSlide(slide *parser.Slide, totalPages int, termW,
 			Render(pageTxt)
 	}
 
-	footerBar := ""
 	if footerLeft != "" || footerRight != "" {
-		gap := innerW - lipgloss.Width(footerLeft) - lipgloss.Width(footerRight)
+		flw := lipgloss.Width(footerLeft)
+		frw := lipgloss.Width(footerRight)
+		availableFooterW := slideW - (padX * 2)
+		gap := availableFooterW - flw - frw
 		if gap < 1 {
 			gap = 1
 		}
-		footerBar = footerLeft + strings.Repeat(" ", gap) + footerRight
-	}
-
-	// Assemble slide vertical elements
-	vAlign := lipgloss.Top
-	hAlign := lipgloss.Left
-	if isLead || isUncover {
-		vAlign = lipgloss.Center
-		hAlign = lipgloss.Center
-	}
-
-	var contentWithHeaderFooter string
-	if isLead {
-		// Lead slide: pure hero content centered
-		contentWithHeaderFooter = mainContent
+		slideRows[slideH-2] = strings.Repeat(" ", padX) + footerLeft + strings.Repeat(" ", gap) + footerRight
 	} else {
-		// Top header, middle body, bottom footer
-		headerSpace := ""
-		if headerStr != "" {
-			headerSpace = headerStr + "\n"
-		}
-		contentWithHeaderFooter = headerSpace + mainContent
-		if footerBar != "" {
-			contentWithHeaderFooter += "\n\n" + footerBar
+		slideRows[slideH-2] = ""
+	}
+
+	// Main body area: from row 2 to slideH - 3
+	contentStartRow := 2
+	contentEndRow := slideH - 2
+	contentH := contentEndRow - contentStartRow
+	if contentH < 1 {
+		contentH = 1
+	}
+
+	// Check for Split Background Image (e.g. ![bg right:40%])
+	var splitImg *parser.BgImage
+	for i := range slide.BgImages {
+		if slide.BgImages[i].Position == parser.BgPositionRight || slide.BgImages[i].Position == parser.BgPositionLeft {
+			splitImg = &slide.BgImages[i]
+			break
 		}
 	}
 
-	// Fill slide canvas with exact background color
-	bgWhitespaceStyle := lipgloss.NewStyle().
-		Background(lipgloss.Color(pal.Background)).
-		Foreground(lipgloss.Color(pal.Foreground))
+	if splitImg != nil {
+		pct := splitImg.SplitPct
+		if pct <= 0 || pct >= 100 {
+			pct = 50
+		}
+		imgW := (slideW * pct) / 100
+		textW := slideW - imgW - padX - 2
+		if textW < 20 {
+			textW = 20
+		}
 
-	canvas := lipgloss.Place(
-		slideW,
-		slideH,
-		hAlign,
-		vAlign,
-		contentWithHeaderFooter,
-		lipgloss.WithWhitespaceStyle(bgWhitespaceStyle),
-	)
+		// Render cover image
+		var imgStr string
+		if splitImg.Fit {
+			imgStr, _ = sr.imgRenderer.Render(splitImg.URL, imgW, contentH, pal.Background)
+		} else {
+			imgStr, _ = sr.imgRenderer.RenderCover(splitImg.URL, imgW, contentH, pal.Background)
+		}
+		imgLines := strings.Split(imgStr, "\n")
+
+		// Render text body
+		mdRenderer := NewMarkdownRenderer(pal, sr.imgRenderer, textW, isLead)
+		bodyText := mdRenderer.RenderNode(slide.AST, slide.Source)
+		bodyLines := strings.Split(bodyText, "\n")
+
+		for r := 0; r < contentH; r++ {
+			var tLine string
+			if r < len(bodyLines) {
+				tLine = bodyLines[r]
+			}
+			tLen := lipgloss.Width(tLine)
+			tPad := textW - tLen
+			if tPad < 0 {
+				tPad = 0
+			}
+
+			var iLine string
+			if r < len(imgLines) {
+				iLine = imgLines[r]
+			}
+			iLen := lipgloss.Width(iLine)
+			iPad := imgW - iLen
+			if iPad < 0 {
+				iPad = 0
+			}
+
+			if splitImg.Position == parser.BgPositionRight {
+				// Text on left, image on right
+				rowContent := strings.Repeat(" ", padX) + tLine + strings.Repeat(" ", tPad+2) + iLine + strings.Repeat(" ", iPad)
+				slideRows[contentStartRow+r] = rowContent
+			} else {
+				// Image on left, text on right
+				rowContent := iLine + strings.Repeat(" ", iPad+2) + tLine + strings.Repeat(" ", tPad)
+				slideRows[contentStartRow+r] = rowContent
+			}
+		}
+	} else {
+		// No split image: normal text flow
+		textW := slideW - (padX * 2)
+		if textW < 20 {
+			textW = 20
+		}
+		mdRenderer := NewMarkdownRenderer(pal, sr.imgRenderer, textW, isLead)
+		bodyText := mdRenderer.RenderNode(slide.AST, slide.Source)
+		bodyLines := strings.Split(bodyText, "\n")
+
+		// Vertical centering for lead / uncover
+		startR := 0
+		if isLead || isUncover {
+			if len(bodyLines) < contentH {
+				startR = (contentH - len(bodyLines)) / 2
+			}
+		} else if len(bodyLines) < contentH-3 {
+			startR = (contentH - len(bodyLines)) / 4
+		}
+
+		for i := 0; i < len(bodyLines) && (startR+i) < contentH; i++ {
+			line := bodyLines[i]
+			if isLead || isUncover {
+				lineW := lipgloss.Width(line)
+				leftMargin := (slideW - lineW) / 2
+				if leftMargin < 0 {
+					leftMargin = 0
+				}
+				slideRows[contentStartRow+startR+i] = strings.Repeat(" ", leftMargin) + line
+			} else {
+				slideRows[contentStartRow+startR+i] = strings.Repeat(" ", padX) + line
+			}
+		}
+	}
+
+	// Guarantee every row has exact slideW length and 100% solid background color
+	const ansiReset = "\x1b[0m"
+	for i := 0; i < slideH; i++ {
+		row := slideRows[i]
+		curW := lipgloss.Width(row)
+		if curW < slideW {
+			row = row + strings.Repeat(" ", slideW-curW)
+		}
+		// Re-inject slide background color after every reset
+		fixedRow := strings.ReplaceAll(row, ansiReset, ansiReset+slideBgAnsi)
+		slideRows[i] = slideBgAnsi + slideFgAnsi + fixedRow + ansiReset
+	}
 
 	if fullScreen {
-		return canvas
+		return strings.Join(slideRows, "\n")
 	}
 
-	// 16:9 Theatrical card presentation with gradient border & shadow
-	borderColors := pal.BorderGradient
-	if len(borderColors) < 2 {
-		borderColors = []string{pal.Primary, pal.Secondary, pal.Primary}
+	// Theater Stage with Soft Drop Shadow
+	stageH := termH - 1
+	stageRows := make([]string, stageH)
+
+	startX := (termW - slideW) / 2
+	startY := (stageH - slideH) / 2
+	if startX < 0 {
+		startX = 0
+	}
+	if startY < 0 {
+		startY = 0
 	}
 
-	var colorList []color.Color
-	for _, c := range borderColors {
-		colorList = append(colorList, lipgloss.Color(c))
+	stageBgAnsi := "\x1b[48;2;15;17;23m" // #0F1117
+	shadowFgAnsi := "\x1b[38;2;6;8;11m"  // Soft drop shadow
+
+	for y := 0; y < stageH; y++ {
+		if y < startY || y > startY+slideH {
+			// Pure stage row
+			stageRows[y] = stageBgAnsi + strings.Repeat(" ", termW) + ansiReset
+		} else if y >= startY && y < startY+slideH {
+			// Row containing slide
+			slideIdx := y - startY
+			leftPad := strings.Repeat(" ", startX)
+			slideRow := slideRows[slideIdx]
+
+			rightShadow := ""
+			remainingW := termW - startX - slideW
+			if remainingW > 0 {
+				if slideIdx > 0 {
+					rightShadow = shadowFgAnsi + stageBgAnsi + "▌" + ansiReset
+					remainingW--
+				}
+			}
+			rightPad := strings.Repeat(" ", remainingW)
+
+			stageRows[y] = stageBgAnsi + leftPad + ansiReset + slideRow + rightShadow + stageBgAnsi + rightPad + ansiReset
+		} else if y == startY+slideH {
+			// Bottom shadow row
+			leftPad := strings.Repeat(" ", startX+1)
+			botShadow := shadowFgAnsi + stageBgAnsi + strings.Repeat("▄", slideW) + ansiReset
+			corner := ""
+			remainingW := termW - startX - 1 - slideW
+			if remainingW > 0 {
+				corner = shadowFgAnsi + stageBgAnsi + "▖" + ansiReset
+				remainingW--
+			}
+			rightPad := strings.Repeat(" ", remainingW)
+			stageRows[y] = stageBgAnsi + leftPad + botShadow + corner + rightPad + ansiReset
+		}
 	}
 
-	cardStyle := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForegroundBlend(colorList...).
-		Background(lipgloss.Color(pal.Background))
-
-	card := cardStyle.Render(canvas)
-
-	// Add subtle terminal drop shadow (1 cell right & bottom)
-	cardWithShadow := addDropShadow(card)
-
-	// Center card in the theater stage
-	theaterStage := lipgloss.Place(
-		termW,
-		termH-1,
-		lipgloss.Center,
-		lipgloss.Center,
-		cardWithShadow,
-	)
-
-	return theaterStage
-}
-
-// addDropShadow adds a 1-cell subtle shadow to the right and bottom of a box.
-func addDropShadow(box string) string {
-	lines := strings.Split(box, "\n")
-	if len(lines) == 0 {
-		return box
-	}
-	shadowChar := lipgloss.NewStyle().Foreground(lipgloss.Color("#161920")).Render("░")
-	w := lipgloss.Width(lines[0])
-
-	var sb strings.Builder
-	for _, line := range lines {
-		sb.WriteString(line)
-		sb.WriteString(shadowChar)
-		sb.WriteString("\n")
-	}
-	// Bottom shadow row
-	bottomShadow := strings.Repeat("░", w+1)
-	sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("#161920")).Render(" " + bottomShadow))
-
-	return sb.String()
+	return strings.Join(stageRows, "\n")
 }
