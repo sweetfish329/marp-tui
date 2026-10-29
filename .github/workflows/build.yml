@@ -1,0 +1,77 @@
+name: Build & Test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build (${{ matrix.target_os }}/${{ matrix.target_arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux
+          - os: ubuntu-latest
+            target_os: linux
+            target_arch: amd64
+            binary_name: marp-tui-linux-amd64
+          - os: ubuntu-latest
+            target_os: linux
+            target_arch: arm64
+            binary_name: marp-tui-linux-arm64
+
+          # macOS
+          - os: macos-latest
+            target_os: darwin
+            target_arch: arm64
+            binary_name: marp-tui-darwin-arm64
+          - os: macos-latest
+            target_os: darwin
+            target_arch: amd64
+            binary_name: marp-tui-darwin-amd64
+
+          # Windows
+          - os: windows-latest
+            target_os: windows
+            target_arch: amd64
+            binary_name: marp-tui-windows-amd64.exe
+          - os: windows-latest
+            target_os: windows
+            target_arch: arm64
+            binary_name: marp-tui-windows-arm64.exe
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.27
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: true
+
+      - name: Run tests (native runner only)
+        if: (matrix.target_os == 'linux' && matrix.target_arch == 'amd64') || (matrix.target_os == 'darwin' && matrix.target_arch == 'arm64') || (matrix.target_os == 'windows' && matrix.target_arch == 'amd64')
+        run: go test -v ./...
+
+      - name: Build binary
+        env:
+          CGO_ENABLED: '0'
+          GOOS: ${{ matrix.target_os }}
+          GOARCH: ${{ matrix.target_arch }}
+        run: |
+          mkdir -p dist
+          go build -trimpath -ldflags="-s -w" -o dist/${{ matrix.binary_name }} ./cmd/marp-tui
+        shell: bash
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.binary_name }}
+          path: dist/${{ matrix.binary_name }}
+          if-no-files-found: error
