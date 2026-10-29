@@ -1,0 +1,55 @@
+package renderer
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/sweetfish329/marp-tui/internal/image"
+	"github.com/sweetfish329/marp-tui/internal/parser"
+)
+
+func TestRenderSlide(t *testing.T) {
+	doc := `---
+marp: true
+theme: default
+paginate: true
+header: "Header Info"
+footer: "Footer Info"
+---
+# Main Title
+
+Here is a paragraph with **bold** text and ` + "`code`" + `.
+
+- Item 1
+- Item 2
+`
+	p := parser.NewMarpParser()
+	slides, err := p.Parse(doc)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+
+	imgR := image.NewImageRenderer("", image.ProtocolHalfBlock)
+	sr := NewSlideRenderer(imgR)
+
+	rendered := sr.RenderSlide(slides[0], 1, 100, 30, false, "")
+	if rendered == "" {
+		t.Fatalf("expected rendered slide output")
+	}
+
+	if !strings.Contains(rendered, "Main Title") {
+		t.Errorf("rendered output should contain title")
+	}
+	if !strings.Contains(rendered, "Item 1") {
+		t.Errorf("rendered output should contain list item")
+	}
+	if !strings.Contains(rendered, "Header Info") {
+		t.Errorf("rendered output should contain header")
+	}
+	if !strings.Contains(rendered, "Footer Info") {
+		t.Errorf("rendered output should contain footer")
+	}
+	if !strings.Contains(rendered, "1 / 1") {
+		t.Errorf("rendered output should contain page number")
+	}
+}
