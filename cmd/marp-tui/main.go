@@ -27,13 +27,17 @@ func main() {
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "marp-tui v%s - High-fidelity Marp presentation viewer for terminal\n\n", version)
-		fmt.Fprintf(os.Stderr, "Usage: marp-tui [flags] <slides.md>\n\n")
+		fmt.Fprintf(os.Stderr, "Usage:\n")
+		fmt.Fprintf(os.Stderr, "  marp-tui [flags]                 Select a Markdown file in current directory\n")
+		fmt.Fprintf(os.Stderr, "  marp-tui [flags] <directory>     Select a Markdown file in <directory>\n")
+		fmt.Fprintf(os.Stderr, "  marp-tui [flags] <slides.md>     Present <slides.md> (relative or absolute path)\n\n")
 		fmt.Fprintf(os.Stderr, "Flags:\n")
 		flag.PrintDefaults()
 		fmt.Fprintf(os.Stderr, "\nControls:\n")
 		fmt.Fprintf(os.Stderr, "  Right, Down, l, Space  Next slide\n")
 		fmt.Fprintf(os.Stderr, "  Left, Up, h, Backspace Previous slide\n")
 		fmt.Fprintf(os.Stderr, "  o, Tab                 Slide overview & jump\n")
+		fmt.Fprintf(os.Stderr, "  b                      Open Markdown file selector\n")
 		fmt.Fprintf(os.Stderr, "  t                      Cycle theme\n")
 		fmt.Fprintf(os.Stderr, "  f                      Toggle 16:9 card / Fullscreen\n")
 		fmt.Fprintf(os.Stderr, "  i                      Toggle image protocol\n")
@@ -49,25 +53,18 @@ func main() {
 		os.Exit(0)
 	}
 
-	targetFile := flag.Arg(0)
-	if targetFile == "" {
-		// If no argument, check if examples/showcase.md exists
-		if _, err := os.Stat("examples/showcase.md"); err == nil {
-			targetFile = "examples/showcase.md"
-			fmt.Println("No slide file specified. Loading examples/showcase.md...")
-		} else {
-			flag.Usage()
-			os.Exit(1)
-		}
+	targetPath := flag.Arg(0)
+	if targetPath == "" {
+		targetPath = "."
 	}
 
-	if _, err := os.Stat(targetFile); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: file not found: %s\n", targetFile)
+	if _, err := os.Stat(targetPath); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: path not found: %s\n", targetPath)
 		os.Exit(1)
 	}
 
 	cfg := ui.Config{
-		FilePath:      targetFile,
+		FilePath:      targetPath,
 		ThemeOverride: *themeFlag,
 		FullScreen:    *fullFlag,
 		ImageProtocol: image.Protocol(*protoFlag),

@@ -124,7 +124,7 @@ func RenderOverviewModal(slides []*parser.Slide, currentIdx int, selectedIdx int
 		Height(modalH)
 
 	box := modalStyle.Render(content)
-	return box
+	return solidifyModalBg(box)
 }
 
 // RenderHelpModal renders an overlay dialog with key shortcuts.
@@ -151,11 +151,13 @@ func RenderHelpModal(width, height int, pal theme.Palette) string {
 	var sb strings.Builder
 	keyStyle := lipgloss.NewStyle().
 		Foreground(lipgloss.Color(pal.Secondary)).
+		Background(lipgloss.Color("#161922")).
 		Bold(true).
 		Width(24)
 
 	descStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#ECEFF4"))
+		Foreground(lipgloss.Color("#ECEFF4")).
+		Background(lipgloss.Color("#161922"))
 
 	for _, item := range DefaultKeyHelp {
 		line := keyStyle.Render(item.Key) + " " + descStyle.Render(item.Desc)
@@ -171,7 +173,19 @@ func RenderHelpModal(width, height int, pal theme.Palette) string {
 		Padding(1, 1).
 		Width(modalW)
 
-	return modalStyle.Render(content)
+	return solidifyModalBg(modalStyle.Render(content))
+}
+
+func solidifyModalBg(box string) string {
+	const modalBgAnsi = "\x1b[48;2;22;25;34m" // #161922
+	const modalFgAnsi = "\x1b[38;2;236;239;244m"
+	lines := strings.Split(box, "\n")
+	for i, l := range lines {
+		fixed := strings.ReplaceAll(l, "\x1b[m", "\x1b[0m"+modalBgAnsi+modalFgAnsi)
+		fixed = strings.ReplaceAll(fixed, "\x1b[0m", "\x1b[0m"+modalBgAnsi+modalFgAnsi)
+		lines[i] = modalBgAnsi + modalFgAnsi + fixed + "\x1b[0m"
+	}
+	return strings.Join(lines, "\n")
 }
 
 func min(a, b int) int {

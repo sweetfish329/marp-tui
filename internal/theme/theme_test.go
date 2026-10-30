@@ -32,11 +32,23 @@ func TestResolvePaletteGaiaLead(t *testing.T) {
 		Classes: []string{"lead"},
 	}
 	p := ResolvePalette(dir, "")
-	if p.Name != "gaia-lead" {
-		t.Errorf("expected gaia-lead, got %s", p.Name)
+	if p.Name != "gaia" {
+		t.Errorf("expected gaia for lead class, got %s", p.Name)
 	}
-	if p.Background != "#0288D1" {
-		t.Errorf("expected bg #0288D1, got %s", p.Background)
+	if p.Background != "#FFF8E1" {
+		t.Errorf("expected bg #FFF8E1, got %s", p.Background)
+	}
+
+	dirGaia := parser.Directives{
+		Theme:   "gaia",
+		Classes: []string{"gaia"},
+	}
+	pGaia := ResolvePalette(dirGaia, "")
+	if pGaia.Name != "gaia-lead" {
+		t.Errorf("expected gaia-lead for gaia class, got %s", pGaia.Name)
+	}
+	if pGaia.Background != "#0288D1" {
+		t.Errorf("expected bg #0288D1, got %s", pGaia.Background)
 	}
 }
 

@@ -40,6 +40,9 @@ Here is a paragraph with **bold** text and ` + "`code`" + `.
 	if !strings.Contains(rendered, "Main Title") {
 		t.Errorf("rendered output should contain title")
 	}
+	if !strings.Contains(rendered, "━") {
+		t.Errorf("rendered output should contain heavy H1 underline rule")
+	}
 	if !strings.Contains(rendered, "Item 1") {
 		t.Errorf("rendered output should contain list item")
 	}
@@ -49,8 +52,8 @@ Here is a paragraph with **bold** text and ` + "`code`" + `.
 	if !strings.Contains(rendered, "Footer Info") {
 		t.Errorf("rendered output should contain footer")
 	}
-	if !strings.Contains(rendered, "1 / 1") {
-		t.Errorf("rendered output should contain page number")
+	if strings.Contains(rendered, "\x1b[m") {
+		t.Errorf("rendered output should not contain bare SGR reset \\x1b[m that drops slide background")
 	}
 }
 

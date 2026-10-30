@@ -63,3 +63,80 @@ theme: default
 		t.Errorf("view should contain Second Slide")
 	}
 }
+
+func TestDirectoryPickerAndMissingFrontmatter(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	marpFile := filepath.Join(tmpDir, "deck.md")
+	marpContent := `---
+marp: true
+---
+# Deck Title
+`
+	if err := os.WriteFile(marpFile, []byte(marpContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	plainFile := filepath.Join(tmpDir, "notes.md")
+	plainContent := `# Plain Notes
+This file has no marp frontmatter.
+`
+	if err := os.WriteFile(plainFile, []byte(plainContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Directory argument opens File Picker TUI
+	mDir, err := NewModel(Config{
+		FilePath:      tmpDir,
+		ImageProtocol: image.ProtocolHalfBlock,
+	})
+	if err != nil {
+		t.Fatalf("expected directory model to succeed: %v", err)
+	}
+	if mDir.mode != ModeFilePicker {
+		t.Fatalf("expected ModeFilePicker for directory, got %v", mDir.mode)
+	}
+	_, _ = mDir.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	pickerView := mDir.View().Content
+	if !strings.Contains(pickerView, "deck.md") || !strings.Contains(pickerView, "notes.md") {
+		t.Errorf("picker view should list both deck.md and notes.md")
+	}
+	if !strings.Contains(pickerView, "Marpフロントマターなし") {
+		t.Errorf("picker view should mark notes.md as lacking Marp frontmatter")
+	}
+
+	// 2. Selecting first item (deck.md with marp: true) opens ModePresentation
+	_, _ = mDir.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if mDir.mode != ModePresentation {
+		t.Errorf("expected ModePresentation after selecting deck.md, got %v", mDir.mode)
+	}
+	if !strings.Contains(mDir.View().Content, "Deck Title") {
+		t.Errorf("expected presentation view to show 'Deck Title'")
+	}
+
+	// 3. Passing a file without marp frontmatter opens ModeFrontmatterWarning
+	mWarn, err := NewModel(Config{
+		FilePath:      plainFile,
+		ImageProtocol: image.ProtocolHalfBlock,
+	})
+	if err != nil {
+		t.Fatalf("expected plain markdown model to succeed: %v", err)
+	}
+	if mWarn.mode != ModeFrontmatterWarning {
+		t.Fatalf("expected ModeFrontmatterWarning for plain markdown file, got %v", mWarn.mode)
+	}
+	_, _ = mWarn.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	warnView := mWarn.View().Content
+	if !strings.Contains(warnView, "Marp用のフロントマター (marp: true) が見つかりません") {
+		t.Errorf("warning view should inform user that marp: true frontmatter is missing")
+	}
+
+	// 4. Pressing Enter on warning screen proceeds to ModePresentation
+	_, _ = mWarn.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if mWarn.mode != ModePresentation {
+		t.Errorf("expected ModePresentation after pressing Enter on warning screen, got %v", mWarn.mode)
+	}
+	if !strings.Contains(mWarn.View().Content, "Plain Notes") {
+		t.Errorf("expected presentation view to render 'Plain Notes'")
+	}
+}

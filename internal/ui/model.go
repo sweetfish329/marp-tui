@@ -20,9 +20,26 @@ import (
 type FileChangedMsg struct{}
 type ClearReloadMsg struct{}
 
+// ViewMode represents the active screen mode of the application.
+type ViewMode int
+
+const (
+	ModePresentation ViewMode = iota
+	ModeFilePicker
+	ModeFrontmatterWarning
+)
+
 // Model is the Bubble Tea v2 model for the Marp presentation viewer.
 type Model struct {
-	filePath        string
+	mode               ViewMode
+	filePath           string
+	pickerDir          string
+	pickerEntries      []PickerEntry
+	pickerIndex        int
+	pickerErr          string
+	hasMarpFrontmatter bool
+	hasAnyFrontmatter  bool
+
 	slides          []*parser.Slide
 	currentIndex    int
 	overviewIndex   int
@@ -30,6 +47,7 @@ type Model struct {
 	height          int
 	fullScreen      bool
 	themeOverride   string
+	imageProtocol   image.Protocol
 	showOverview    bool
 	showHelp        bool
 	reloadIndicator string
@@ -49,52 +67,126 @@ type Config struct {
 	ImageProtocol image.Protocol
 }
 
-// NewModel creates an initialized presentation model.
+// NewModel creates an initialized presentation or file-picker model.
 func NewModel(cfg Config) (*Model, error) {
-	data, err := os.ReadFile(cfg.FilePath)
-	if err != nil {
-		return nil, fmt.Errorf("could not read file %s: %w", cfg.FilePath, err)
-	}
-
 	p := parser.NewMarpParser()
-	slides, err := p.Parse(string(data))
-	if err != nil {
-		return nil, fmt.Errorf("could not parse presentation: %w", err)
-	}
-	if len(slides) == 0 {
-		return nil, fmt.Errorf("presentation contains no slides")
+	target := strings.TrimSpace(cfg.FilePath)
+	if target == "" {
+		target = "."
 	}
 
-	baseDir := filepath.Dir(cfg.FilePath)
-	imgR := image.NewImageRenderer(baseDir, cfg.ImageProtocol)
-	slideR := renderer.NewSlideRenderer(imgR)
-
-	w, err := watcher.NewFileWatcher(cfg.FilePath)
+	info, err := os.Stat(target)
 	if err != nil {
-		// Non-fatal: continue without watcher if fsnotify fails
-		w = nil
+		return nil, fmt.Errorf("path not found %s: %w", target, err)
 	}
 
 	m := &Model{
-		filePath:      cfg.FilePath,
-		slides:        slides,
-		currentIndex:  0,
-		overviewIndex: 0,
 		width:         80,
 		height:        24,
 		fullScreen:    cfg.FullScreen,
 		themeOverride: cfg.ThemeOverride,
+		imageProtocol: cfg.ImageProtocol,
 		parser:        p,
-		imgRenderer:   imgR,
-		slideRenderer: slideR,
-		watcher:       w,
+	}
+
+	if info.IsDir() {
+		if err := m.openPicker(target); err != nil {
+			return nil, fmt.Errorf("could not read directory %s: %w", target, err)
+		}
+		return m, nil
+	}
+
+	if err := m.loadFile(target); err != nil {
+		return nil, err
 	}
 
 	return m, nil
 }
 
+func (m *Model) openPicker(dir string) error {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		absDir = dir
+	}
+	entries, err := ScanMarkdownDirectory(absDir, m.parser)
+	if err != nil {
+		return err
+	}
+	m.mode = ModeFilePicker
+	m.pickerDir = absDir
+	m.pickerEntries = entries
+	m.pickerIndex = 0
+	m.pickerErr = ""
+	return nil
+}
+
+func (m *Model) loadFile(filePath string) error {
+	absPath, err := filepath.Abs(filePath)
+	if err == nil {
+		filePath = absPath
+	}
+
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return fmt.Errorf("could not read file %s: %w", filePath, err)
+	}
+
+	content := string(data)
+	fDir, _, fErr := parser.ParseFrontmatter(content)
+	hasMarp := false
+	hasFM := false
+	if fErr == nil {
+		hasMarp = fDir.Marp
+		hasFM = fDir.HasFrontmatter
+	}
+
+	slides, err := m.parser.Parse(content)
+	if err != nil {
+		return fmt.Errorf("could not parse presentation: %w", err)
+	}
+	if len(slides) == 0 {
+		return fmt.Errorf("presentation contains no slides")
+	}
+
+	if m.watcher != nil {
+		_ = m.watcher.Close()
+		m.watcher = nil
+	}
+
+	baseDir := filepath.Dir(filePath)
+	imgR := image.NewImageRenderer(baseDir, m.imageProtocol)
+	slideR := renderer.NewSlideRenderer(imgR)
+
+	w, err := watcher.NewFileWatcher(filePath)
+	if err != nil {
+		w = nil
+	}
+
+	m.filePath = filePath
+	m.pickerDir = baseDir
+	m.slides = slides
+	m.currentIndex = 0
+	m.overviewIndex = 0
+	m.hasMarpFrontmatter = hasMarp
+	m.hasAnyFrontmatter = hasFM
+	m.imgRenderer = imgR
+	m.slideRenderer = slideR
+	m.watcher = w
+
+	if hasMarp {
+		m.mode = ModePresentation
+	} else {
+		m.mode = ModeFrontmatterWarning
+	}
+	return nil
+}
+
 // Init initializes the model and starts the file watcher.
 func (m *Model) Init() tea.Cmd {
+	return m.startWatcherCmd()
+}
+
+func (m *Model) startWatcherCmd() tea.Cmd {
 	if m.watcher != nil {
 		m.watchCh = make(chan struct{}, 5)
 		_ = m.watcher.Start(func() {
@@ -139,6 +231,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.MouseClickMsg:
+		if m.mode != ModePresentation {
+			return m, nil
+		}
 		if msg.Button == tea.MouseLeft {
 			m.nextSlide()
 		} else if msg.Button == tea.MouseRight {
@@ -148,6 +243,83 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyPressMsg:
 		key := msg.String()
+
+		// Handle File Picker Mode
+		if m.mode == ModeFilePicker {
+			switch key {
+			case "q", "esc", "ctrl+c":
+				if m.watcher != nil {
+					_ = m.watcher.Close()
+				}
+				return m, tea.Quit
+			case "up", "k":
+				if m.pickerIndex > 0 {
+					m.pickerIndex--
+				}
+			case "down", "j":
+				if m.pickerIndex < len(m.pickerEntries)-1 {
+					m.pickerIndex++
+				}
+			case "g", "home":
+				m.pickerIndex = 0
+			case "G", "end":
+				if len(m.pickerEntries) > 0 {
+					m.pickerIndex = len(m.pickerEntries) - 1
+				}
+			case "backspace", "left", "h":
+				parent := filepath.Dir(m.pickerDir)
+				if parent != "" && parent != m.pickerDir {
+					if err := m.openPicker(parent); err != nil {
+						m.pickerErr = err.Error()
+					}
+				}
+			case "r":
+				if err := m.openPicker(m.pickerDir); err != nil {
+					m.pickerErr = err.Error()
+				}
+			case "enter", "space", "right", "l":
+				if m.pickerIndex >= 0 && m.pickerIndex < len(m.pickerEntries) {
+					selected := m.pickerEntries[m.pickerIndex]
+					if selected.IsDir {
+						if err := m.openPicker(selected.FullPath); err != nil {
+							m.pickerErr = err.Error()
+						}
+						return m, nil
+					}
+					if err := m.loadFile(selected.FullPath); err != nil {
+						m.pickerErr = err.Error()
+						return m, nil
+					}
+					return m, m.startWatcherCmd()
+				}
+			}
+			return m, nil
+		}
+
+		// Handle Missing Marp Frontmatter Warning Mode
+		if m.mode == ModeFrontmatterWarning {
+			switch key {
+			case "q", "esc", "ctrl+c":
+				if m.watcher != nil {
+					_ = m.watcher.Close()
+				}
+				return m, tea.Quit
+			case "enter", "space":
+				m.mode = ModePresentation
+				return m, nil
+			case "b":
+				dir := m.pickerDir
+				if dir == "" && m.filePath != "" {
+					dir = filepath.Dir(m.filePath)
+				}
+				if dir == "" {
+					dir = "."
+				}
+				_ = m.openPicker(dir)
+				return m, nil
+			}
+			return m, nil
+		}
 
 		// If help modal is open, any key or ? closes it
 		if m.showHelp {
@@ -238,6 +410,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Tick(2*time.Second, func(t time.Time) tea.Msg {
 				return ClearReloadMsg{}
 			})
+
+		case "b":
+			dir := m.pickerDir
+			if dir == "" && m.filePath != "" {
+				dir = filepath.Dir(m.filePath)
+			}
+			if dir == "" {
+				dir = "."
+			}
+			_ = m.openPicker(dir)
+			return m, nil
 		}
 	}
 
@@ -261,7 +444,16 @@ func (m *Model) reloadFile() {
 	if err != nil {
 		return
 	}
-	slides, err := m.parser.Parse(string(data))
+	content := string(data)
+	fDir, _, fErr := parser.ParseFrontmatter(content)
+	if fErr == nil {
+		m.hasMarpFrontmatter = fDir.Marp
+		m.hasAnyFrontmatter = fDir.HasFrontmatter
+		if m.mode == ModeFrontmatterWarning && m.hasMarpFrontmatter {
+			m.mode = ModePresentation
+		}
+	}
+	slides, err := m.parser.Parse(content)
 	if err != nil || len(slides) == 0 {
 		return
 	}
@@ -273,6 +465,18 @@ func (m *Model) reloadFile() {
 
 // View renders the TUI screen using Bubble Tea v2's tea.View.
 func (m *Model) View() tea.View {
+	if m.mode == ModeFilePicker {
+		v := tea.NewView(RenderFilePicker(m.pickerDir, m.pickerEntries, m.pickerIndex, m.width, m.height, m.pickerErr))
+		v.AltScreen = true
+		return v
+	}
+
+	if m.mode == ModeFrontmatterWarning {
+		v := tea.NewView(RenderFrontmatterWarning(m.filePath, m.hasAnyFrontmatter, m.width, m.height))
+		v.AltScreen = true
+		return v
+	}
+
 	if len(m.slides) == 0 {
 		v := tea.NewView("No slides available.")
 		v.AltScreen = true
@@ -319,16 +523,25 @@ func (m *Model) renderStatusBar(pal theme.Palette) string {
 		themeName += " [override]"
 	}
 
-	fileInfo := lipgloss.NewStyle().
-		Foreground(lipgloss.Color(pal.Muted)).
-		Render(fmt.Sprintf(" %s (%s)", baseName, themeName))
+	barBg := "\x1b[48;2;18;21;28m" // #12151C
+	mutedFg := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.Muted)).Background(lipgloss.Color("#12151C"))
+
+	slideTitle := ExtractSlideTitle(m.slides[m.currentIndex])
+	if len(slideTitle) > 24 {
+		slideTitle = slideTitle[:21] + "..."
+	}
+	marpWarn := ""
+	if !m.hasMarpFrontmatter {
+		marpWarn = " [⚠ No marp:true]"
+	}
+	fileInfo := mutedFg.Render(fmt.Sprintf(" %s (%s)%s · %s", baseName, themeName, marpWarn, slideTitle))
 
 	// Center indicator: live badge or reloaded
 	centerText := "● LIVE"
-	centerStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#4CAF50"))
+	centerStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#4CAF50")).Background(lipgloss.Color("#12151C"))
 	if m.reloadIndicator != "" {
 		centerText = m.reloadIndicator
-		centerStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#FFD54F")).Bold(true)
+		centerStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#FFD54F")).Background(lipgloss.Color("#12151C")).Bold(true)
 	}
 
 	// Dot progress indicator e.g. "● ● ○ ○"
@@ -346,12 +559,13 @@ func (m *Model) renderStatusBar(pal theme.Palette) string {
 		dots = "   " + strings.Join(dotArr, " ")
 	}
 
-	centerBadge := centerStyle.Render(centerText) + lipgloss.NewStyle().Foreground(lipgloss.Color(pal.Muted)).Render(dots)
+	centerBadge := centerStyle.Render(centerText) + mutedFg.Render(dots)
 
 	// Right indicator: slide numbers and percentage
 	pct := int(float64(m.currentIndex+1) / float64(len(m.slides)) * 100)
 	pageInfo := lipgloss.NewStyle().
 		Foreground(lipgloss.Color(pal.Primary)).
+		Background(lipgloss.Color("#12151C")).
 		Bold(true).
 		Render(fmt.Sprintf("%d/%d (%d%%) [?] Help ", m.currentIndex+1, len(m.slides), pct))
 
@@ -369,14 +583,9 @@ func (m *Model) renderStatusBar(pal theme.Palette) string {
 		gap2 = 1
 	}
 
-	barContent := fileInfo + strings.Repeat(" ", gap1) + centerBadge + strings.Repeat(" ", gap2) + pageInfo
-
-	barStyle := lipgloss.NewStyle().
-		Background(lipgloss.Color("#12151C")).
-		Foreground(lipgloss.Color(pal.Muted)).
-		Width(m.width)
-
-	return barStyle.Render(barContent)
+	barContent := barBg + fileInfo + barBg + strings.Repeat(" ", gap1) + centerBadge + barBg + strings.Repeat(" ", gap2) + pageInfo + "\x1b[0m"
+	barContent = strings.ReplaceAll(barContent, "\x1b[m", "\x1b[0m"+barBg)
+	return barContent
 }
 
 func overlayCenter(screenW, screenH int, background, modal string) string {

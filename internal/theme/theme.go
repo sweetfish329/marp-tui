@@ -13,171 +13,219 @@ import (
 type Palette struct {
 	Name             string
 	IsDark           bool
-	Background       string
-	Foreground       string
-	Primary          string // Primary accent (H1, borders, highlights)
-	Secondary        string // Secondary accent (H2, badges)
-	Muted            string // Subdued text (header, footer, page number)
-	CodeBg           string
+	CenterContent    bool   // Whether non-lead slides vertically center content (default, uncover)
+	Background       string // Main slide background
+	SurfaceBg        string // Optional 135deg diagonal tint background (used by Gaia)
+	Foreground       string // Main body text color
+	HeadingFg        string // Heading (H1-H6) color
+	Primary          string // Highlight / accent (links, heading strong, active UI)
+	Secondary        string // Secondary accent
+	Muted            string // Subdued text (header, footer, page number, quote marks)
+	InlineCodeBg     string // Inline `code` background
+	InlineCodeFg     string // Inline `code` foreground
+	CodeBg           string // Code block background
+	CodeFg           string // Code block default text color
 	CodeBorder       string
 	TableBorder      string
 	TableHeaderBg    string
 	TableHeaderFg    string
-	TableEvenBg      string
-	TableOddBg       string
+	TableEvenBg      string // 2nd, 4th tbody row
+	TableOddBg       string // 1st, 3rd tbody row (striped)
 	BlockquoteBg     string
 	BlockquoteBorder string
 	ChromaTheme      string
 	BorderGradient   []string
 }
 
-// Built-in theme definitions
+// Built-in theme definitions matching official Marp Core themes (default, gaia, uncover)
 var (
 	DefaultLight = Palette{
 		Name:             "default",
 		IsDark:           false,
+		CenterContent:    true,
 		Background:       "#FFFFFF",
+		SurfaceBg:        "",
 		Foreground:       "#24292F",
-		Primary:          "#0288D1",
-		Secondary:        "#0097A7",
+		HeadingFg:        "#244466",
+		Primary:          "#0969DA",
+		Secondary:        "#4488CC",
 		Muted:            "#6E7781",
+		InlineCodeBg:     "#EFF1F3",
+		InlineCodeFg:     "#24292F",
 		CodeBg:           "#F6F8FA",
+		CodeFg:           "#24292F",
 		CodeBorder:       "#D0D7DE",
 		TableBorder:      "#D0D7DE",
-		TableHeaderBg:    "#E1F5FE",
-		TableHeaderFg:    "#01579B",
-		TableEvenBg:      "#FFFFFF",
-		TableOddBg:       "#F6F8FA",
-		BlockquoteBg:     "#F6F8FA",
-		BlockquoteBorder: "#0288D1",
+		TableHeaderBg:    "#FFFFFF",
+		TableHeaderFg:    "#24292F",
+		TableEvenBg:      "#F6F8FA",
+		TableOddBg:       "#FFFFFF",
+		BlockquoteBg:     "#FFFFFF",
+		BlockquoteBorder: "#D0D7DE",
 		ChromaTheme:      "github",
-		BorderGradient:   []string{"#0288D1", "#26A69A", "#0288D1"},
+		BorderGradient:   []string{"#244466", "#4488CC", "#244466"},
 	}
 
 	DefaultDark = Palette{
 		Name:             "default-invert",
 		IsDark:           true,
-		Background:       "#1E222A",
-		Foreground:       "#ECEFF4",
-		Primary:          "#4FC3F7",
-		Secondary:        "#80CBC4",
-		Muted:            "#7E8C9A",
-		CodeBg:           "#161920",
-		CodeBorder:       "#3B4252",
-		TableBorder:      "#3B4252",
-		TableHeaderBg:    "#253342",
-		TableHeaderFg:    "#81D4FA",
-		TableEvenBg:      "#1E222A",
-		TableOddBg:       "#252A34",
-		BlockquoteBg:     "#252A34",
-		BlockquoteBorder: "#4FC3F7",
+		CenterContent:    true,
+		Background:       "#0D1117",
+		SurfaceBg:        "",
+		Foreground:       "#E6EDF3",
+		HeadingFg:        "#79C0FF",
+		Primary:          "#58A6FF",
+		Secondary:        "#79C0FF",
+		Muted:            "#8B949E",
+		InlineCodeBg:     "#2D333B",
+		InlineCodeFg:     "#E6EDF3",
+		CodeBg:           "#161B22",
+		CodeFg:           "#E6EDF3",
+		CodeBorder:       "#30363D",
+		TableBorder:      "#30363D",
+		TableHeaderBg:    "#0D1117",
+		TableHeaderFg:    "#E6EDF3",
+		TableEvenBg:      "#161B22",
+		TableOddBg:       "#0D1117",
+		BlockquoteBg:     "#0D1117",
+		BlockquoteBorder: "#3B434B",
 		ChromaTheme:      "dracula",
-		BorderGradient:   []string{"#4FC3F7", "#80CBC4", "#4FC3F7"},
+		BorderGradient:   []string{"#58A6FF", "#79C0FF", "#58A6FF"},
 	}
 
 	GaiaLight = Palette{
 		Name:             "gaia",
 		IsDark:           false,
+		CenterContent:    false,
 		Background:       "#FFF8E1",
+		SurfaceBg:        "#FAF2D7", // Subtle 135deg upper-left diagonal tone from Marp Gaia
 		Foreground:       "#455A64",
-		Primary:          "#00838F",
-		Secondary:        "#FF8F00",
-		Muted:            "#78909C",
-		CodeBg:           "#F5EEDC",
-		CodeBorder:       "#CFD8DC",
-		TableBorder:      "#CFD8DC",
-		TableHeaderBg:    "#FFE082",
-		TableHeaderFg:    "#37474F",
+		HeadingFg:        "#455A64",
+		Primary:          "#0288D1",
+		Secondary:        "#0288D1",
+		Muted:            "#6A7A7D",
+		InlineCodeBg:     "#6A7A7D",
+		InlineCodeFg:     "#FFF8E1",
+		CodeBg:           "#455A64",
+		CodeFg:           "#F8F8F8",
+		CodeBorder:       "#455A64",
+		TableBorder:      "#455A64",
+		TableHeaderBg:    "#455A64",
+		TableHeaderFg:    "#FFF8E1",
+		TableOddBg:       "#ECE6D1", // rgba(69,90,100,0.1) blended on #FFF8E1
 		TableEvenBg:      "#FFF8E1",
-		TableOddBg:       "#F5EEDC",
-		BlockquoteBg:     "#F5EEDC",
-		BlockquoteBorder: "#00838F",
-		ChromaTheme:      "monokailight",
-		BorderGradient:   []string{"#00838F", "#FF8F00", "#00838F"},
+		BlockquoteBg:     "#FFF8E1",
+		BlockquoteBorder: "#6A7A7D",
+		ChromaTheme:      "marp-hljs",
+		BorderGradient:   []string{"#0288D1", "#455A64", "#0288D1"},
 	}
 
 	GaiaDark = Palette{
 		Name:             "gaia-invert",
 		IsDark:           true,
-		Background:       "#004D40",
-		Foreground:       "#E0F2F1",
-		Primary:          "#FFD54F",
-		Secondary:        "#80CBC4",
-		Muted:            "#80CBC4",
-		CodeBg:           "#00332C",
-		CodeBorder:       "#00695C",
-		TableBorder:      "#00695C",
-		TableHeaderBg:    "#00695C",
-		TableHeaderFg:    "#FFD54F",
-		TableEvenBg:      "#004D40",
-		TableOddBg:       "#003D33",
-		BlockquoteBg:     "#003D33",
-		BlockquoteBorder: "#FFD54F",
-		ChromaTheme:      "monokai",
-		BorderGradient:   []string{"#FFD54F", "#00897B", "#FFD54F"},
+		CenterContent:    false,
+		Background:       "#455A64",
+		SurfaceBg:        "#3F535C",
+		Foreground:       "#FFF8E1",
+		HeadingFg:        "#FFF8E1",
+		Primary:          "#81D4FA",
+		Secondary:        "#81D4FA",
+		Muted:            "#DAD8C8",
+		InlineCodeBg:     "#DAD8C8",
+		InlineCodeFg:     "#455A64",
+		CodeBg:           "#263238",
+		CodeFg:           "#F8F8F8",
+		CodeBorder:       "#263238",
+		TableBorder:      "#FFF8E1",
+		TableHeaderBg:    "#FFF8E1",
+		TableHeaderFg:    "#455A64",
+		TableOddBg:       "#586B74",
+		TableEvenBg:      "#455A64",
+		BlockquoteBg:     "#455A64",
+		BlockquoteBorder: "#DAD8C8",
+		ChromaTheme:      "marp-hljs",
+		BorderGradient:   []string{"#81D4FA", "#FFF8E1", "#81D4FA"},
 	}
 
 	GaiaLead = Palette{
 		Name:             "gaia-lead",
 		IsDark:           true,
+		CenterContent:    false,
 		Background:       "#0288D1",
-		Foreground:       "#FFFFFF",
-		Primary:          "#80DEEA",
-		Secondary:        "#B2EBF2",
-		Muted:            "#E0F7FA",
-		CodeBg:           "#0277BD",
+		SurfaceBg:        "#027FC4",
+		Foreground:       "#FFF8E1",
+		HeadingFg:        "#FFF8E1",
+		Primary:          "#81D4FA",
+		Secondary:        "#81D4FA",
+		Muted:            "#CCE2DE",
+		InlineCodeBg:     "#CCE2DE",
+		InlineCodeFg:     "#0288D1",
+		CodeBg:           "#01579B",
+		CodeFg:           "#F8F8F8",
 		CodeBorder:       "#01579B",
-		TableBorder:      "#01579B",
-		TableHeaderBg:    "#01579B",
-		TableHeaderFg:    "#FFFFFF",
+		TableBorder:      "#FFF8E1",
+		TableHeaderBg:    "#FFF8E1",
+		TableHeaderFg:    "#0288D1",
+		TableOddBg:       "#1B94D6",
 		TableEvenBg:      "#0288D1",
-		TableOddBg:       "#0277BD",
-		BlockquoteBg:     "#0277BD",
-		BlockquoteBorder: "#80DEEA",
-		ChromaTheme:      "monokai",
-		BorderGradient:   []string{"#80DEEA", "#FFFFFF", "#80DEEA"},
+		BlockquoteBg:     "#0288D1",
+		BlockquoteBorder: "#CCE2DE",
+		ChromaTheme:      "marp-hljs",
+		BorderGradient:   []string{"#81D4FA", "#FFF8E1", "#81D4FA"},
 	}
 
 	UncoverLight = Palette{
 		Name:             "uncover",
 		IsDark:           false,
-		Background:       "#FBFBFB",
+		CenterContent:    true,
+		Background:       "#FDFCFF",
+		SurfaceBg:        "",
 		Foreground:       "#202228",
-		Primary:          "#E91E63",
-		Secondary:        "#00BCD4",
+		HeadingFg:        "#202228",
+		Primary:          "#009DD5",
+		Secondary:        "#009DD5",
 		Muted:            "#757575",
+		InlineCodeBg:     "#E8E8EC",
+		InlineCodeFg:     "#202228",
 		CodeBg:           "#F0F2F5",
+		CodeFg:           "#202228",
 		CodeBorder:       "#E0E0E0",
-		TableBorder:      "#E0E0E0",
-		TableHeaderBg:    "#FCE4EC",
-		TableHeaderFg:    "#C2185B",
-		TableEvenBg:      "#FBFBFB",
-		TableOddBg:       "#F5F5F5",
-		BlockquoteBg:     "#F5F5F5",
-		BlockquoteBorder: "#E91E63",
+		TableBorder:      "#202228",
+		TableHeaderBg:    "#202228",
+		TableHeaderFg:    "#FDFCFF",
+		TableOddBg:       "#F2F1F5",
+		TableEvenBg:      "#FDFCFF",
+		BlockquoteBg:     "#FDFCFF",
+		BlockquoteBorder: "#009DD5",
 		ChromaTheme:      "github",
-		BorderGradient:   []string{"#E91E63", "#00BCD4", "#E91E63"},
+		BorderGradient:   []string{"#009DD5", "#202228", "#009DD5"},
 	}
 
 	UncoverDark = Palette{
 		Name:             "uncover-invert",
 		IsDark:           true,
+		CenterContent:    true,
 		Background:       "#202228",
-		Foreground:       "#FBFBFB",
-		Primary:          "#00E5FF",
-		Secondary:        "#FF4081",
+		SurfaceBg:        "",
+		Foreground:       "#FDFCFF",
+		HeadingFg:        "#FDFCFF",
+		Primary:          "#60D0F0",
+		Secondary:        "#60D0F0",
 		Muted:            "#9E9E9E",
+		InlineCodeBg:     "#353842",
+		InlineCodeFg:     "#FDFCFF",
 		CodeBg:           "#16181D",
+		CodeFg:           "#FDFCFF",
 		CodeBorder:       "#333842",
-		TableBorder:      "#333842",
-		TableHeaderBg:    "#2C313C",
-		TableHeaderFg:    "#00E5FF",
+		TableBorder:      "#FDFCFF",
+		TableHeaderBg:    "#FDFCFF",
+		TableHeaderFg:    "#202228",
+		TableOddBg:       "#2A2D35",
 		TableEvenBg:      "#202228",
-		TableOddBg:       "#252932",
-		BlockquoteBg:     "#252932",
-		BlockquoteBorder: "#00E5FF",
+		BlockquoteBg:     "#202228",
+		BlockquoteBorder: "#60D0F0",
 		ChromaTheme:      "dracula",
-		BorderGradient:   []string{"#00E5FF", "#FF4081", "#00E5FF"},
+		BorderGradient:   []string{"#60D0F0", "#FDFCFF", "#60D0F0"},
 	}
 )
 
@@ -192,12 +240,12 @@ func ResolvePalette(dir parser.Directives, overrideTheme string) Palette {
 	}
 
 	isInvert := dir.HasClass("invert")
-	isLead := dir.HasClass("lead")
+	isGaiaClass := dir.HasClass("gaia")
 
 	var base Palette
 	switch themeName {
 	case "gaia":
-		if isLead && !isInvert {
+		if isGaiaClass && !isInvert {
 			base = GaiaLead
 		} else if isInvert {
 			base = GaiaDark
@@ -221,6 +269,8 @@ func ResolvePalette(dir parser.Directives, overrideTheme string) Palette {
 	// Apply custom backgroundColor / color overrides
 	if dir.BackgroundColor != "" {
 		base.Background = dir.BackgroundColor
+		base.SurfaceBg = "" // Custom background disables theme gradient
+		base.BlockquoteBg = dir.BackgroundColor
 		c, err := ParseHexColor(dir.BackgroundColor)
 		if err == nil {
 			base.IsDark = IsColorDark(c)
@@ -228,11 +278,13 @@ func ResolvePalette(dir parser.Directives, overrideTheme string) Palette {
 				base.ChromaTheme = "dracula"
 				if dir.Color == "" {
 					base.Foreground = "#ECEFF4"
+					base.HeadingFg = "#ECEFF4"
 				}
 			} else {
 				base.ChromaTheme = "github"
 				if dir.Color == "" {
 					base.Foreground = "#24292F"
+					base.HeadingFg = "#24292F"
 				}
 			}
 		}
@@ -240,6 +292,9 @@ func ResolvePalette(dir parser.Directives, overrideTheme string) Palette {
 
 	if dir.Color != "" {
 		base.Foreground = dir.Color
+		base.HeadingFg = dir.Color
+		base.Primary = dir.Color
+		base.Secondary = dir.Color
 	}
 
 	return base

@@ -184,6 +184,8 @@ func (p *MarpParser) Parse(content string) ([]*Slide, error) {
 
 	var slides []*Slide
 	currentGlobal := globalDirectives.Clone()
+	docTheme := currentGlobal.Theme
+	hasScopedTheme := make([]bool, len(rawSlides))
 
 	for i, raw := range rawSlides {
 		// Extract HTML comment directives
@@ -192,6 +194,9 @@ func (p *MarpParser) Parse(content string) ([]*Slide, error) {
 		// Apply global entries to running state
 		for _, entry := range globalEntries {
 			currentGlobal.ApplyEntry(entry.Key, entry.Value)
+			if strings.EqualFold(entry.Key, "theme") {
+				docTheme = strings.TrimSpace(entry.Value)
+			}
 		}
 
 		// Effective directives for this slide start with a copy of currentGlobal
@@ -200,13 +205,16 @@ func (p *MarpParser) Parse(content string) ([]*Slide, error) {
 		// Apply scoped (spot) entries
 		for _, entry := range scopedEntries {
 			effective.ApplyEntry(entry.Key, entry.Value)
+			if strings.EqualFold(entry.Key, "theme") {
+				hasScopedTheme[i] = true
+			}
 		}
 
 		// Extract background images
 		bgImages, cleanContent := ParseBgImages(raw)
 
-		// Remove HTML comments from display content
-		displayContent := htmlCommentRegex.ReplaceAllString(cleanContent, "")
+		// Remove HTML comments from display content (preserving inline code and code blocks)
+		displayContent := StripHTMLComments(cleanContent)
 		displayContent = strings.TrimSpace(displayContent)
 
 		// Parse AST
@@ -224,6 +232,14 @@ func (p *MarpParser) Parse(content string) ([]*Slide, error) {
 			AST:          doc,
 			Source:       source,
 		})
+	}
+
+	// In Marpit/Marp Core, 'theme' is a global directive that applies to the entire deck
+	// (unless explicitly scoped with '_theme' for marp-tui flexibility).
+	for i, s := range slides {
+		if !hasScopedTheme[i] && docTheme != "" {
+			s.Directives.Theme = docTheme
+		}
 	}
 
 	return slides, nil

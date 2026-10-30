@@ -11,6 +11,7 @@ var DefaultKeyHelp = []KeyHelpItem{
 	{Key: "← / h / Backspace", Desc: "Previous slide"},
 	{Key: "g / G", Desc: "First / Last slide"},
 	{Key: "o / Tab", Desc: "Slide overview & jump"},
+	{Key: "b", Desc: "Open Markdown file selector"},
 	{Key: "t", Desc: "Cycle theme (default/gaia/uncover)"},
 	{Key: "f", Desc: "Toggle 16:9 card / Fullscreen"},
 	{Key: "i", Desc: "Toggle image rendering mode"},

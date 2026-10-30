@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -134,5 +135,28 @@ theme: default
 	// Slide 4 inherits global paginate: true from Slide 2
 	if !slides[3].Directives.Paginate {
 		t.Errorf("slide 4 should inherit paginate true")
+	}
+}
+
+func TestPreserveHTMLCommentInsideInlineCode(t *testing.T) {
+	doc := `---
+marp: true
+---
+<!-- _class: invert -->
+This slide demonstrates ` + "`<!-- _class: invert -->`" + ` and custom colors.
+`
+	p := NewMarpParser()
+	slides, err := p.Parse(doc)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	if len(slides) != 1 {
+		t.Fatalf("expected 1 slide, got %d", len(slides))
+	}
+	if !slides[0].Directives.HasClass("invert") {
+		t.Errorf("expected slide to have class invert")
+	}
+	if !strings.Contains(slides[0].CleanContent, "`<!-- _class: invert -->`") {
+		t.Errorf("expected inline code comment to be preserved in CleanContent, got: %q", slides[0].CleanContent)
 	}
 }
