@@ -24,8 +24,52 @@ func NewSlideRenderer(imgRenderer *image.ImageRenderer) *SlideRenderer {
 	}
 }
 
+// GraphicOverlay represents a pixel-layer graphic sequence (Sixel, Kitty, or iTerm2)
+// extracted from the text grid to be painted at exact terminal coordinates after
+// Bubble Tea's cell renderer finishes flushing background cells.
+type GraphicOverlay struct {
+	Col int    // 0-based terminal column
+	Row int    // 0-based terminal row
+	Seq string // Raw DCS / APC / OSC graphic escape sequence(s)
+}
+
+// FormatOverlaySequence builds an atomic synchronized terminal escape stream that positions
+// and renders extracted graphic overlays without disturbing Ultraviolet's cursor or cell state.
+func FormatOverlaySequence(overlays []GraphicOverlay, proto image.Protocol) string {
+	if len(overlays) == 0 {
+		if proto == image.ProtocolKitty {
+			// Ensure any lingering Kitty/Ghostty placements from a previous slide are cleared
+			return "\x1b_Ga=d,d=a,q=2\x1b\\"
+		}
+		return ""
+	}
+
+	var sb strings.Builder
+	sb.WriteString("\x1b[?2026h") // Begin Synchronized Update
+	sb.WriteString("\x1b7")       // Save cursor (DECSC)
+	if proto == image.ProtocolKitty {
+		sb.WriteString("\x1b_Ga=d,d=a,q=2\x1b\\")
+	}
+	for _, ov := range overlays {
+		row1 := max(1, ov.Row+1)
+		col1 := max(1, ov.Col+1)
+		sb.WriteString(fmt.Sprintf("\x1b[%d;%dH", row1, col1))
+		sb.WriteString(ov.Seq)
+	}
+	sb.WriteString("\x1b8")       // Restore cursor (DECRC)
+	sb.WriteString("\x1b[?2026l") // End Synchronized Update
+	return sb.String()
+}
+
 // RenderSlide renders a single slide into the given terminal dimensions.
 func (sr *SlideRenderer) RenderSlide(slide *parser.Slide, totalPages int, termW, termH int, fullScreen bool, themeOverride string) string {
+	rendered, _ := sr.RenderSlideWithOverlays(slide, totalPages, termW, termH, fullScreen, themeOverride)
+	return rendered
+}
+
+// RenderSlideWithOverlays renders the cell-accurate slide stage and extracts any pixel-layer
+// graphic sequences (Sixel, Kitty, iTerm2) along with their exact terminal cell coordinates.
+func (sr *SlideRenderer) RenderSlideWithOverlays(slide *parser.Slide, totalPages int, termW, termH int, fullScreen bool, themeOverride string) (string, []GraphicOverlay) {
 	if termW < 40 {
 		termW = 40
 	}
@@ -72,10 +116,10 @@ func (sr *SlideRenderer) RenderSlide(slide *parser.Slide, totalPages int, termW,
 		}
 
 		targetH := availH
-		targetW := int(float64(targetH) * 3.2)
+		targetW := int(float64(targetH) * 3.5)
 		if targetW > availW {
 			targetW = availW
-			targetH = int(float64(targetW) / 3.2)
+			targetH = int(float64(targetW) / 3.5)
 		}
 		slideW = targetW
 		slideH = targetH
@@ -247,28 +291,33 @@ func (sr *SlideRenderer) RenderSlide(slide *parser.Slide, totalPages int, termW,
 		}
 	}
 
-	// Composite every row with cell-accurate background & foreground state machine
+	stageH := termH - 1
+	startX := 0
+	startY := 0
+	if !fullScreen {
+		startX = max(0, (termW-slideW)/2)
+		startY = max(0, (stageH-slideH)/2)
+	}
+
+	// Extract pixel-layer graphic sequences (Sixel, Kitty, iTerm2) with their exact
+	// terminal coordinates BEFORE cell composition, so compositeSlideRow paints the full
+	// slide background cleanly underneath without black bars or cell-erase collisions.
+	var overlays []GraphicOverlay
 	for y := 0; y < slideH; y++ {
-		slideRows[y] = compositeSlideRow(slideRows[y], y, slideH, slideW, bgRGBA, surfaceRGBA, hasSurface, fgRGBA)
+		cleanRow, rowOverlays := extractRowGraphics(slideRows[y], startX, startY+y)
+		if len(rowOverlays) > 0 {
+			overlays = append(overlays, rowOverlays...)
+		}
+		slideRows[y] = compositeSlideRow(cleanRow, y, slideH, slideW, bgRGBA, surfaceRGBA, hasSurface, fgRGBA)
 	}
 
 	if fullScreen {
-		return strings.Join(slideRows, "\n")
+		return strings.Join(slideRows, "\n"), overlays
 	}
 
 	// Theater Stage with Soft Drop Shadow
 	const ansiReset = "\x1b[0m"
-	stageH := termH - 1
 	stageRows := make([]string, stageH)
-
-	startX := (termW - slideW) / 2
-	startY := (stageH - slideH) / 2
-	if startX < 0 {
-		startX = 0
-	}
-	if startY < 0 {
-		startY = 0
-	}
 
 	stageBgAnsi := "\x1b[48;2;11;13;18m" // Deep theater backdrop (#0B0D12)
 	shadowFgAnsi := "\x1b[38;2;4;5;8m"   // Crisp drop shadow
@@ -307,7 +356,127 @@ func (sr *SlideRenderer) RenderSlide(slide *parser.Slide, totalPages int, termW,
 		}
 	}
 
-	return strings.Join(stageRows, "\n")
+	return strings.Join(stageRows, "\n"), overlays
+}
+
+// extractRowGraphics scans a slide row for DCS (Sixel), APC (Kitty/Ghostty), or OSC 1337 (iTerm2)
+// graphic escape sequences, records their 0-based terminal column/row coordinates, and returns
+// the stripped text row so underlying background cells are painted cleanly across the entire row.
+func extractRowGraphics(rawRow string, baseCol, absRow int) (string, []GraphicOverlay) {
+	if !hasInlineGraphics(rawRow) {
+		return rawRow, nil
+	}
+
+	var clean strings.Builder
+	var overlays []GraphicOverlay
+	col := 0
+	i := 0
+	n := len(rawRow)
+
+	findStringTerminator := func(start int) int {
+		j := start
+		for j < n {
+			if rawRow[j] == 0x07 || rawRow[j] == 0x9c {
+				return j + 1
+			}
+			if rawRow[j] == '\x1b' && j+1 < n && rawRow[j+1] == '\\' {
+				return j + 2
+			}
+			j++
+		}
+		return n
+	}
+
+	for i < n {
+		if rawRow[i] == '\x1b' {
+			if i+1 >= n {
+				clean.WriteByte('\x1b')
+				i++
+				continue
+			}
+			second := rawRow[i+1]
+			switch second {
+			case 'P': // Sixel DCS
+				end := findStringTerminator(i + 2)
+				overlays = append(overlays, GraphicOverlay{
+					Col: baseCol + col,
+					Row: absRow,
+					Seq: rawRow[i:end],
+				})
+				i = end
+				continue
+
+			case '_': // Kitty / Ghostty APC (coalesce consecutive chunks)
+				if i+2 < n && rawRow[i+2] == 'G' {
+					start := i
+					end := findStringTerminator(i + 3)
+					for end+2 < n && rawRow[end] == '\x1b' && rawRow[end+1] == '_' && rawRow[end+2] == 'G' {
+						end = findStringTerminator(end + 3)
+					}
+					overlays = append(overlays, GraphicOverlay{
+						Col: baseCol + col,
+						Row: absRow,
+						Seq: rawRow[start:end],
+					})
+					i = end
+					continue
+				}
+				end := findStringTerminator(i + 2)
+				clean.WriteString(rawRow[i:end])
+				i = end
+				continue
+
+			case ']': // iTerm2 OSC 1337
+				end := findStringTerminator(i + 2)
+				if strings.HasPrefix(rawRow[i+2:], "1337;") {
+					overlays = append(overlays, GraphicOverlay{
+						Col: baseCol + col,
+						Row: absRow,
+						Seq: rawRow[i:end],
+					})
+				} else {
+					clean.WriteString(rawRow[i:end])
+				}
+				i = end
+				continue
+
+			case '[': // CSI sequence (SGR etc.): keep in clean row, zero width
+				j := i + 2
+				for j < n && !(rawRow[j] >= 0x40 && rawRow[j] <= 0x7E) {
+					j++
+				}
+				if j < n {
+					j++
+				}
+				clean.WriteString(rawRow[i:j])
+				i = j
+				continue
+
+			default:
+				end := min(n, i+2)
+				clean.WriteString(rawRow[i:end])
+				i = end
+				continue
+			}
+		}
+
+		nextEsc := strings.IndexByte(rawRow[i:], '\x1b')
+		var seg string
+		if nextEsc == -1 {
+			seg = rawRow[i:]
+			i = n
+		} else {
+			seg = rawRow[i : i+nextEsc]
+			i += nextEsc
+		}
+		clean.WriteString(seg)
+		gr := uniseg.NewGraphemes(seg)
+		for gr.Next() {
+			col += visualWidth(gr.Str())
+		}
+	}
+
+	return clean.String(), overlays
 }
 
 func computeVerticalStart(bodyLineCount, contentH int, isLead, isUncover, centerContent bool) int {
@@ -398,19 +567,87 @@ func compositeSlideRow(rawRow string, y, slideH, slideW int, bgMain, bgSurface c
 	n := len(rawRow)
 
 	for i < n {
-		// Check for ANSI CSI sequence \x1b[...
-		if rawRow[i] == '\x1b' && i+1 < n && rawRow[i+1] == '[' {
-			j := i + 2
-			for j < n && !((rawRow[j] >= 'A' && rawRow[j] <= 'Z') || (rawRow[j] >= 'a' && rawRow[j] <= 'z')) {
-				j++
+		if rawRow[i] == '\x1b' {
+			if i+1 >= n {
+				out.WriteByte('\x1b')
+				i++
+				continue
 			}
-			if j < n {
-				cmd := rawRow[j]
-				params := rawRow[i+2 : j]
-				if cmd == 'm' {
-					applySGRParams(params, &curFg, &curBg, &curStyle)
+
+			second := rawRow[i+1]
+			switch second {
+			case '[':
+				// CSI sequence: ESC [ ... FinalByte (0x40-0x7E / '@'-'~')
+				j := i + 2
+				for j < n && !(rawRow[j] >= 0x40 && rawRow[j] <= 0x7E) {
+					j++
 				}
-				i = j + 1
+				if j < n {
+					cmd := rawRow[j]
+					params := rawRow[i+2 : j]
+					if cmd == 'm' {
+						applySGRParams(params, &curFg, &curBg, &curStyle)
+					}
+					i = j + 1
+				} else {
+					i = n
+				}
+				continue
+
+			case 'P', '_', '^':
+				// DCS (ESC P - Sixel etc), APC (ESC _ - Kitty etc), PM (ESC ^)
+				// Terminated by ST (ESC \ or 0x9c) or BEL (\x07)
+				j := i + 2
+				foundST := false
+				for j < n {
+					if rawRow[j] == 0x07 || rawRow[j] == 0x9c {
+						j++
+						foundST = true
+						break
+					}
+					if rawRow[j] == '\x1b' && j+1 < n && rawRow[j+1] == '\\' {
+						j += 2
+						foundST = true
+						break
+					}
+					j++
+				}
+				if !foundST {
+					j = n
+				}
+				// Pass through graphic escape sequence directly
+				out.WriteString(rawRow[i:j])
+				i = j
+				continue
+
+			case ']':
+				// OSC sequence: ESC ] ... (BEL \x07 or ST ESC \)
+				j := i + 2
+				foundEnd := false
+				for j < n {
+					if rawRow[j] == 0x07 || rawRow[j] == 0x9c {
+						j++
+						foundEnd = true
+						break
+					}
+					if rawRow[j] == '\x1b' && j+1 < n && rawRow[j+1] == '\\' {
+						j += 2
+						foundEnd = true
+						break
+					}
+					j++
+				}
+				if !foundEnd {
+					j = n
+				}
+				out.WriteString(rawRow[i:j])
+				i = j
+				continue
+
+			default:
+				// Other 2-byte escape sequences (ESC Fe, ESC Fs, etc.)
+				out.WriteString(rawRow[i : i+2])
+				i += 2
 				continue
 			}
 		}
@@ -445,18 +682,27 @@ func compositeSlideRow(rawRow string, y, slideH, slideW int, bgMain, bgSurface c
 		}
 	}
 
-	// Pad remaining cells to exact slideW
-	actualW := visualWidth(rawRow)
-	rem := slideW - actualW
-	for p := 0; p < rem; p++ {
-		targetBg := slideBgAt(col)
-		emitState(targetBg, defaultFgSeq, "")
-		out.WriteByte(' ')
-		col++
+	// Pad remaining cells to exact slideW.
+	// If the row contains inline graphics protocols (Sixel, Kitty, iTerm2),
+	// do not append blank space padding that could overwrite/erase the graphical raster.
+	if !hasInlineGraphics(rawRow) {
+		actualW := visualWidth(rawRow)
+		rem := slideW - actualW
+		for p := 0; p < rem; p++ {
+			targetBg := slideBgAt(col)
+			emitState(targetBg, defaultFgSeq, "")
+			out.WriteByte(' ')
+			col++
+		}
 	}
 
 	out.WriteString("\x1b[0m")
 	return out.String()
+}
+
+// hasInlineGraphics checks whether a row contains Sixel, Kitty, or iTerm2 graphic escape sequences.
+func hasInlineGraphics(s string) bool {
+	return strings.Contains(s, "\x1bP") || strings.Contains(s, "\x1b_G") || strings.Contains(s, "\x1b]1337")
 }
 
 func applySGRParams(params string, curFg, curBg, curStyle *string) {

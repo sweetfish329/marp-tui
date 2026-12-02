@@ -28,20 +28,53 @@ const (
 	ProtocolKitty     Protocol = "kitty"
 	ProtocolITerm2    Protocol = "iterm2"
 	ProtocolSixel     Protocol = "sixel"
-	ProtocolAuto      Protocol = "auto"
 )
+
+// IsInsideMultiplexer reports whether the terminal is running inside a terminal multiplexer
+// (tmux, Zellij, GNU screen, Herdr) that may intercept raw graphic sequences.
+func IsInsideMultiplexer() bool {
+	termProg := strings.ToLower(os.Getenv("TERM_PROGRAM"))
+	return os.Getenv("TMUX") != "" ||
+		os.Getenv("ZELLIJ") != "" ||
+		os.Getenv("STY") != "" ||
+		os.Getenv("HERDR_PANE_ID") != "" ||
+		os.Getenv("HERDR") != "" ||
+		termProg == "herdr"
+}
 
 // DetectProtocol detects the best supported protocol from environment variables.
 func DetectProtocol() Protocol {
-	if os.Getenv("KITTY_WINDOW_ID") != "" || os.Getenv("KITTY_PID") != "" {
+	if IsInsideMultiplexer() {
+		return ProtocolHalfBlock
+	}
+
+	termProg := strings.ToLower(os.Getenv("TERM_PROGRAM"))
+	term := strings.ToLower(os.Getenv("TERM"))
+
+	// Ghostty and Kitty natively support the Kitty Graphics Protocol
+	if os.Getenv("KITTY_WINDOW_ID") != "" ||
+		os.Getenv("KITTY_PID") != "" ||
+		os.Getenv("GHOSTTY_RESOURCES_DIR") != "" ||
+		termProg == "ghostty" ||
+		termProg == "kitty" ||
+		strings.Contains(term, "ghostty") ||
+		strings.Contains(term, "xterm-kitty") {
 		return ProtocolKitty
 	}
-	termProg := strings.ToLower(os.Getenv("TERM_PROGRAM"))
-	if termProg == "iterm.app" || termProg == "wezterm" {
+
+	// iTerm2 and WezTerm natively support inline images (OSC 1337)
+	if termProg == "iterm.app" ||
+		termProg == "wezterm" ||
+		os.Getenv("ITERM_SESSION_ID") != "" ||
+		os.Getenv("WEZTERM_EXECUTABLE") != "" {
 		return ProtocolITerm2
 	}
-	// For cross-platform stability (especially Windows Terminal, VSCode terminal, Alacritty, tmux),
-	// HalfBlock truecolor is the default and provides perfect Lip Gloss layout composition.
+
+	// Windows Terminal (v1.22+) sets WT_SESSION and natively supports Sixel graphics
+	if os.Getenv("WT_SESSION") != "" {
+		return ProtocolSixel
+	}
+
 	return ProtocolHalfBlock
 }
 
@@ -49,20 +82,23 @@ func DetectProtocol() Protocol {
 type ImageRenderer struct {
 	baseDir  string
 	protocol Protocol
+	autoMode bool
+	cellPxW  int
+	cellPxH  int
 	cache    map[string]string
 	imgCache map[string]image.Image
 	mu       sync.RWMutex
 	client   *http.Client
 }
 
-// NewImageRenderer creates a new ImageRenderer.
-func NewImageRenderer(baseDir string, proto Protocol) *ImageRenderer {
-	if proto == ProtocolAuto || proto == "" {
-		proto = DetectProtocol()
-	}
+// NewImageRenderer creates a new ImageRenderer using automatic terminal protocol detection.
+func NewImageRenderer(baseDir string) *ImageRenderer {
 	return &ImageRenderer{
 		baseDir:  baseDir,
-		protocol: proto,
+		protocol: DetectProtocol(),
+		autoMode: true,
+		cellPxW:  10,
+		cellPxH:  20,
 		cache:    make(map[string]string),
 		imgCache: make(map[string]image.Image),
 		client: &http.Client{
@@ -71,12 +107,32 @@ func NewImageRenderer(baseDir string, proto Protocol) *ImageRenderer {
 	}
 }
 
-// SetProtocol changes the current rendering protocol.
-func (r *ImageRenderer) SetProtocol(proto Protocol) {
+// NewImageRendererWithProtocol creates an ImageRenderer pinned to a specific protocol.
+func NewImageRendererWithProtocol(baseDir string, proto Protocol) *ImageRenderer {
+	return &ImageRenderer{
+		baseDir:  baseDir,
+		protocol: proto,
+		autoMode: false,
+		cellPxW:  10,
+		cellPxH:  20,
+		cache:    make(map[string]string),
+		imgCache: make(map[string]image.Image),
+		client: &http.Client{
+			Timeout: 5 * time.Second,
+		},
+	}
+}
+
+// UpgradeAutoProtocol upgrades the protocol when a terminal capability query confirms support.
+func (r *ImageRenderer) UpgradeAutoProtocol(proto Protocol) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if !r.autoMode || r.protocol != ProtocolHalfBlock || IsInsideMultiplexer() {
+		return false
+	}
 	r.protocol = proto
-	r.cache = make(map[string]string) // clear cached strings
+	r.cache = make(map[string]string)
+	return true
 }
 
 // GetProtocol returns the current rendering protocol.
@@ -84,6 +140,40 @@ func (r *ImageRenderer) GetProtocol() Protocol {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.protocol
+}
+
+// IsOverlayProtocol reports whether the active protocol renders on a pixel layer
+// (Kitty, Sixel, iTerm2) rather than character cells (HalfBlock).
+func (r *ImageRenderer) IsOverlayProtocol() bool {
+	p := r.GetProtocol()
+	return p == ProtocolKitty || p == ProtocolSixel || p == ProtocolITerm2
+}
+
+// SetCellSize updates the measured pixel dimensions of a single terminal character cell.
+// Returns true if the cell size changed and caches were invalidated.
+func (r *ImageRenderer) SetCellSize(pxW, pxH int) bool {
+	if pxW < 4 || pxH < 8 || pxW > 128 || pxH > 256 {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cellPxW == pxW && r.cellPxH == pxH {
+		return false
+	}
+	r.cellPxW = pxW
+	r.cellPxH = pxH
+	r.cache = make(map[string]string)
+	return true
+}
+
+// GetCellSize returns the pixel width and height of a single terminal character cell.
+func (r *ImageRenderer) GetCellSize() (int, int) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.cellPxW <= 0 || r.cellPxH <= 0 {
+		return 10, 20
+	}
+	return r.cellPxW, r.cellPxH
 }
 
 // Render renders an image to fit within width and height cells.
@@ -109,23 +199,37 @@ func (r *ImageRenderer) Render(imgURL string, maxCellsW, maxCellsH int, bgHex st
 		return placeholder, err
 	}
 
-	var rendered string
-	switch proto {
-	case ProtocolKitty:
-		rendered = r.renderKitty(img, maxCellsW, maxCellsH)
-	case ProtocolITerm2:
-		rendered = r.renderITerm2(img, maxCellsW, maxCellsH)
-	case ProtocolSixel:
-		rendered = r.renderSixel(img, maxCellsW, maxCellsH, bgHex)
-	default: // ProtocolHalfBlock
-		rendered = r.renderHalfBlock(img, maxCellsW, maxCellsH, bgHex)
-	}
+	rendered := r.renderByProtocol(img, maxCellsW, maxCellsH, bgHex, proto)
 
 	r.mu.Lock()
 	r.cache[cacheKey] = rendered
 	r.mu.Unlock()
 
 	return rendered, nil
+}
+
+// RenderImage renders an in-memory image.Image to fit within width and height cells.
+func (r *ImageRenderer) RenderImage(img image.Image, maxCellsW, maxCellsH int, bgHex string) (string, error) {
+	if maxCellsW <= 0 || maxCellsH <= 0 || img == nil {
+		return "", nil
+	}
+
+	proto := r.GetProtocol()
+	rendered := r.renderByProtocol(img, maxCellsW, maxCellsH, bgHex, proto)
+	return rendered, nil
+}
+
+func (r *ImageRenderer) renderByProtocol(img image.Image, maxCellsW, maxCellsH int, bgHex string, proto Protocol) string {
+	switch proto {
+	case ProtocolKitty:
+		return r.renderKitty(img, maxCellsW, maxCellsH)
+	case ProtocolITerm2:
+		return r.renderITerm2(img, maxCellsW, maxCellsH)
+	case ProtocolSixel:
+		return r.renderSixel(img, maxCellsW, maxCellsH, bgHex)
+	default:
+		return r.renderHalfBlock(img, maxCellsW, maxCellsH, bgHex)
+	}
 }
 
 // RenderCover renders an image cropped to completely fill the target area (Cover mode).
@@ -151,12 +255,10 @@ func (r *ImageRenderer) RenderCover(imgURL string, targetCellsW, targetCellsH in
 
 	var rendered string
 	switch proto {
-	case ProtocolKitty:
-		rendered = r.renderKitty(img, targetCellsW, targetCellsH)
-	case ProtocolITerm2:
-		rendered = r.renderITerm2(img, targetCellsW, targetCellsH)
-	case ProtocolSixel:
-		rendered = r.renderSixel(img, targetCellsW, targetCellsH, bgHex)
+	case ProtocolKitty, ProtocolITerm2, ProtocolSixel:
+		cellW, cellH := r.GetCellSize()
+		cropped := cropToAspect(img, targetCellsW*cellW, targetCellsH*cellH)
+		rendered = r.renderByProtocol(cropped, targetCellsW, targetCellsH, bgHex, proto)
 	default:
 		rendered = r.renderHalfBlockCover(img, targetCellsW, targetCellsH, bgHex)
 	}
@@ -339,15 +441,62 @@ func (r *ImageRenderer) renderHalfBlock(img image.Image, maxCellsW, maxCellsH in
 	return sb.String()
 }
 
+func cropToAspect(img image.Image, targetW, targetH int) image.Image {
+	if targetW <= 0 || targetH <= 0 {
+		return img
+	}
+	b := img.Bounds()
+	srcW, srcH := b.Dx(), b.Dy()
+	if srcW <= 0 || srcH <= 0 {
+		return img
+	}
+
+	srcAspect := float64(srcW) / float64(srcH)
+	dstAspect := float64(targetW) / float64(targetH)
+
+	cropW, cropH := srcW, srcH
+	if srcAspect > dstAspect {
+		cropW = max(1, int(float64(srcH)*dstAspect))
+	} else if srcAspect < dstAspect {
+		cropH = max(1, int(float64(srcW)/dstAspect))
+	}
+
+	offX := b.Min.X + (srcW-cropW)/2
+	offY := b.Min.Y + (srcH-cropH)/2
+
+	dst := image.NewRGBA(image.Rect(0, 0, cropW, cropH))
+	draw.Draw(dst, dst.Bounds(), img, image.Point{X: offX, Y: offY}, draw.Src)
+	return dst
+}
+
+func (r *ImageRenderer) scaleDownIfNeeded(img image.Image, maxW, maxH int) image.Image {
+	b := img.Bounds()
+	srcW, srcH := b.Dx(), b.Dy()
+	if srcW <= maxW && srcH <= maxH {
+		return img
+	}
+	scale := min(float64(maxW)/float64(srcW), float64(maxH)/float64(srcH))
+	newW := max(1, int(float64(srcW)*scale))
+	newH := max(1, int(float64(srcH)*scale))
+	dst := image.NewRGBA(image.Rect(0, 0, newW, newH))
+	draw.CatmullRom.Scale(dst, dst.Bounds(), img, b, draw.Src, nil)
+	return dst
+}
+
 func (r *ImageRenderer) renderKitty(img image.Image, maxCellsW, maxCellsH int) string {
-	// Encode to PNG in memory
+	cellPxW, cellPxH := r.GetCellSize()
+	// Downscale oversized photos while keeping 1:1 vector heading images untouched
+	prepared := r.scaleDownIfNeeded(img, min(1920, maxCellsW*cellPxW*2), min(1080, maxCellsH*cellPxH*2))
+
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
+	if err := png.Encode(&buf, prepared); err != nil {
 		return r.renderHalfBlock(img, maxCellsW, maxCellsH, "#000000")
 	}
 
 	encoded := base64.StdEncoding.EncodeToString(buf.Bytes())
-	// Chunk into 4096-byte slices according to Kitty protocol
+	// Chunk into 4096-byte slices according to Kitty protocol.
+	// q=2 suppresses terminal OK/error replies so Bubble Tea's input reader stays clean;
+	// C=1 keeps the cursor stationary.
 	var sb strings.Builder
 	const chunkSize = 4096
 	total := len(encoded)
@@ -360,25 +509,84 @@ func (r *ImageRenderer) renderKitty(img image.Image, maxCellsW, maxCellsH int) s
 		}
 		chunk := encoded[i:end]
 		if i == 0 {
-			sb.WriteString(fmt.Sprintf("\x1b_Ga=T,f=100,c=%d,r=%d,m=%d;%s\x1b\\", maxCellsW, maxCellsH, m, chunk))
+			sb.WriteString(fmt.Sprintf("\x1b_Ga=T,q=2,C=1,f=100,c=%d,r=%d,m=%d;%s\x1b\\", maxCellsW, maxCellsH, m, chunk))
 		} else {
-			sb.WriteString(fmt.Sprintf("\x1b_Gm=%d;%s\x1b\\", m, chunk))
+			sb.WriteString(fmt.Sprintf("\x1b_Gq=2,m=%d;%s\x1b\\", m, chunk))
 		}
 	}
 	return sb.String()
 }
 
 func (r *ImageRenderer) renderITerm2(img image.Image, maxCellsW, maxCellsH int) string {
+	cellPxW, cellPxH := r.GetCellSize()
+	prepared := r.scaleDownIfNeeded(img, min(1920, maxCellsW*cellPxW*2), min(1080, maxCellsH*cellPxH*2))
+
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
+	if err := png.Encode(&buf, prepared); err != nil {
 		return r.renderHalfBlock(img, maxCellsW, maxCellsH, "#000000")
 	}
 	encoded := base64.StdEncoding.EncodeToString(buf.Bytes())
-	return fmt.Sprintf("\x1b]1337;File=inline=1;width=%d;height=%d:%s\a", maxCellsW, maxCellsH, encoded)
+	return fmt.Sprintf("\x1b]1337;File=inline=1;width=%d;height=%d;preserveAspectRatio=1;doNotMoveCursor=1:%s\a", maxCellsW, maxCellsH, encoded)
 }
 
 func (r *ImageRenderer) renderSixel(img image.Image, maxCellsW, maxCellsH int, bgHex string) string {
-	// Sixel encoding fallback to high-quality HalfBlock for consistent truecolor
+	bounds := img.Bounds()
+	srcW := bounds.Dx()
+	srcH := bounds.Dy()
+	if srcW == 0 || srcH == 0 || maxCellsW <= 0 || maxCellsH <= 0 {
+		return ""
+	}
+
+	cellPxW, cellPxH := r.GetCellSize()
+	targetW := min(1600, maxCellsW*cellPxW)
+	targetH := min(960, maxCellsH*cellPxH)
+
+	scale := min(float64(targetW)/float64(srcW), float64(targetH)/float64(srcH))
+	if scale > 1.0 {
+		scale = 1.0 // avoid pixelation upscaling beyond source resolution
+	}
+
+	newW := max(1, int(float64(srcW)*scale))
+	newH := max(1, int(float64(srcH)*scale))
+
+	scaled := image.NewRGBA(image.Rect(0, 0, newW, newH))
+	if newW == srcW && newH == srcH {
+		draw.Draw(scaled, scaled.Bounds(), img, bounds.Min, draw.Src)
+	} else {
+		draw.CatmullRom.Scale(scaled, scaled.Bounds(), img, bounds, draw.Src, nil)
+	}
+
+	// Make height an exact multiple of 6 so Sixel bands align cleanly;
+	// any extra padding rows remain transparent (Alpha=0) so no extra strip is drawn.
+	paddedH := newH
+	if rem := paddedH % 6; rem != 0 {
+		paddedH += (6 - rem)
+	}
+
+	bgCol := parseHex(bgHex)
+	dst := image.NewRGBA(image.Rect(0, 0, newW, paddedH))
+
+	// Convert semi-transparent anti-aliased edge pixels using matte pre-blending against bgCol
+	// while keeping background pixels (alpha < 28) strictly transparent (RGBA{0,0,0,0}).
+	// Because P2=1 is used, skipped transparent pixels preserve the underlying slide cell
+	// background (including diagonal two-tone themes), and matte blending prevents dark fringes.
+	for y := 0; y < newH; y++ {
+		for x := 0; x < newW; x++ {
+			c := scaled.RGBAAt(x, y)
+			if c.A < 28 {
+				dst.SetRGBA(x, y, color.RGBA{})
+			} else if c.A == 255 {
+				dst.SetRGBA(x, y, c)
+			} else {
+				br, bg, bb := blendAlpha(c, bgCol)
+				dst.SetRGBA(x, y, color.RGBA{R: br, G: bg, B: bb, A: 255})
+			}
+		}
+	}
+
+	if out := encodeSixelTransparent(dst); out != "" {
+		return out
+	}
 	return r.renderHalfBlock(img, maxCellsW, maxCellsH, bgHex)
 }
 
@@ -416,14 +624,25 @@ func parseHex(hexStr string) color.RGBA {
 }
 
 func blendAlpha(src color.Color, bg color.RGBA) (uint8, uint8, uint8) {
-	r, g, b, a := src.RGBA() // 0-65535
+	r, g, b, a := src.RGBA()
+	if a == 0 {
+		return bg.R, bg.G, bg.B
+	}
+	if a >= 0xffff {
+		return uint8(r >> 8), uint8(g >> 8), uint8(b >> 8)
+	}
 	alpha := float64(a) / 65535.0
-	bgR := float64(bg.R)
-	bgG := float64(bg.G)
-	bgB := float64(bg.B)
-
-	outR := uint8(float64(r>>8)*alpha + bgR*(1.0-alpha))
-	outG := uint8(float64(g>>8)*alpha + bgG*(1.0-alpha))
-	outB := uint8(float64(b>>8)*alpha + bgB*(1.0-alpha))
-	return outR, outG, outB
+	invAlpha := 1.0 - alpha
+	// Handle un-premultiplied color.RGBA struct literals (where channel > alpha) gracefully,
+	// while using exact Porter-Duff premultiplied composition for standard Go images.
+	if r > a || g > a || b > a {
+		outR := float64(r>>8)*alpha + float64(bg.R)*invAlpha
+		outG := float64(g>>8)*alpha + float64(bg.G)*invAlpha
+		outB := float64(b>>8)*alpha + float64(bg.B)*invAlpha
+		return uint8(outR + 0.5), uint8(outG + 0.5), uint8(outB + 0.5)
+	}
+	outR := min(255.0, float64(r)/257.0+float64(bg.R)*invAlpha)
+	outG := min(255.0, float64(g)/257.0+float64(bg.G)*invAlpha)
+	outB := min(255.0, float64(b)/257.0+float64(bg.B)*invAlpha)
+	return uint8(outR + 0.5), uint8(outG + 0.5), uint8(outB + 0.5)
 }

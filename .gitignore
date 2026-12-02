@@ -34,3 +34,6 @@ go.work.sum
 
 .codegraph/
 .serena/
+
+# Local artifacts
+*.html

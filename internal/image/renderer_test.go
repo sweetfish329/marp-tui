@@ -31,7 +31,7 @@ func TestImageRendererHalfBlock(t *testing.T) {
 	}
 	f.Close()
 
-	r := NewImageRenderer(tmpDir, ProtocolHalfBlock)
+	r := NewImageRendererWithProtocol(tmpDir, ProtocolHalfBlock)
 	rendered, err := r.Render("test.png", 10, 5, "#FFFFFF")
 	if err != nil {
 		t.Fatalf("render error: %v", err)
@@ -64,7 +64,7 @@ func TestImageRendererCover(t *testing.T) {
 	}
 	f.Close()
 
-	r := NewImageRenderer(tmpDir, ProtocolHalfBlock)
+	r := NewImageRendererWithProtocol(tmpDir, ProtocolHalfBlock)
 	rendered, err := r.RenderCover("test.png", 20, 10, "#FFFFFF")
 	if err != nil {
 		t.Fatalf("render error: %v", err)
@@ -83,5 +83,82 @@ func TestBlendAlpha(t *testing.T) {
 	// Expect ~128
 	if r < 120 || r > 135 || g < 120 || g > 135 || b < 120 || b > 135 {
 		t.Errorf("unexpected blend result: (%d,%d,%d)", r, g, b)
+	}
+}
+
+func TestDetectProtocolGhosttyAndMultiplexer(t *testing.T) {
+	t.Setenv("TMUX", "")
+	t.Setenv("ZELLIJ", "")
+	t.Setenv("STY", "")
+	t.Setenv("HERDR", "")
+	t.Setenv("HERDR_PANE_ID", "")
+	t.Setenv("WT_SESSION", "")
+	t.Setenv("KITTY_WINDOW_ID", "")
+	t.Setenv("KITTY_PID", "")
+	t.Setenv("GHOSTTY_RESOURCES_DIR", "")
+	t.Setenv("TERM_PROGRAM", "ghostty")
+	t.Setenv("TERM", "xterm-ghostty")
+
+	if got := DetectProtocol(); got != ProtocolKitty {
+		t.Errorf("expected Ghostty to detect ProtocolKitty, got %v", got)
+	}
+
+	// Windows Terminal session detects Sixel directly
+	t.Setenv("TERM_PROGRAM", "")
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("WT_SESSION", "1234-5678")
+	if got := DetectProtocol(); got != ProtocolSixel {
+		t.Errorf("expected Windows Terminal WT_SESSION to detect ProtocolSixel, got %v", got)
+	}
+
+	// Inside Herdr multiplexer (TERM_PROGRAM=herdr), auto detection should safely fall back to HalfBlock
+	t.Setenv("TERM_PROGRAM", "herdr")
+	if got := DetectProtocol(); got != ProtocolHalfBlock {
+		t.Errorf("expected Herdr multiplexer session to fall back to ProtocolHalfBlock, got %v", got)
+	}
+}
+
+func TestKittyAndSixelProtocols(t *testing.T) {
+	t.Setenv("HERDR", "")
+	t.Setenv("HERDR_PANE_ID", "")
+	t.Setenv("TMUX", "")
+
+	img := image.NewRGBA(image.Rect(0, 0, 40, 20))
+	// Half transparent, half solid blue
+	for y := 0; y < 20; y++ {
+		for x := 20; x < 40; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 33, G: 150, B: 243, A: 255})
+		}
+	}
+
+	rAuto := NewImageRenderer(".")
+	if !rAuto.SetCellSize(12, 24) {
+		t.Errorf("expected SetCellSize(12, 24) to update cell dimensions")
+	}
+	w, h := rAuto.GetCellSize()
+	if w != 12 || h != 24 {
+		t.Errorf("expected cell size 12x24, got %dx%d", w, h)
+	}
+
+	// Test Kitty sequence uses quiet q=2 and stationary cursor C=1
+	rKitty := NewImageRendererWithProtocol(".", ProtocolKitty)
+	rKitty.SetCellSize(12, 24)
+	kittyOut, err := rKitty.RenderImage(img, 10, 2, "#FFF8E1")
+	if err != nil {
+		t.Fatalf("unexpected kitty render error: %v", err)
+	}
+	if !strings.Contains(kittyOut, "a=T,q=2,C=1,f=100,c=10,r=2") {
+		t.Errorf("expected Kitty sequence with q=2,C=1, got %q", kittyOut[:min(40, len(kittyOut))])
+	}
+
+	// Test Sixel sequence uses P2=1 transparent mode
+	rSixel := NewImageRendererWithProtocol(".", ProtocolSixel)
+	rSixel.SetCellSize(12, 24)
+	sixelOut, err := rSixel.RenderImage(img, 10, 2, "#FFF8E1")
+	if err != nil {
+		t.Fatalf("unexpected sixel render error: %v", err)
+	}
+	if !strings.HasPrefix(sixelOut, "\x1bP0;1") {
+		t.Errorf("expected Sixel P2=1 header, got %q", sixelOut[:min(20, len(sixelOut))])
 	}
 }

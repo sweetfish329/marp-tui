@@ -9,6 +9,7 @@ import (
 	"github.com/alecthomas/chroma/v2"
 	"github.com/alecthomas/chroma/v2/quick"
 	"github.com/alecthomas/chroma/v2/styles"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/sweetfish329/marp-tui/internal/image"
 	"github.com/sweetfish329/marp-tui/internal/theme"
 	"github.com/yuin/goldmark/ast"
@@ -168,6 +169,22 @@ func (r *MarkdownRenderer) renderHeading(h *ast.Heading) string {
 	ruleColor := r.palette.TableBorder
 	if ruleColor == "" {
 		ruleColor = r.palette.Muted
+	}
+
+	// When a pixel-layer graphics protocol (Sixel, Kitty/Ghostty, iTerm2) is active,
+	// automatically render enlarged vector font headings for slide titles (H1 and H2).
+	// On character-cell terminals (HalfBlock), fall back cleanly to crisp Lip Gloss text.
+	if r.imgRenderer != nil && r.imgRenderer.IsOverlayProtocol() && h.Level <= 2 {
+		centered := r.isLead || r.isUncover
+		if imgStr, ok := RenderHeadingImage(r.imgRenderer, text, h.Level, r.width, headingColor, r.palette.Background, centered); ok {
+			if !centered && h.Level == 2 {
+				rule := lipgloss.NewStyle().
+					Foreground(lipgloss.Color(ruleColor)).
+					Render(strings.Repeat("─", r.width))
+				return imgStr + "\n" + rule
+			}
+			return imgStr
+		}
 	}
 
 	style := lipgloss.NewStyle().
@@ -585,18 +602,24 @@ func (r *MarkdownRenderer) renderTable(t *extast.Table) string {
 			used += add
 		}
 	} else {
-		// Shrink columns proportionally if wider than slide
-		used := 0
-		for c := 0; c < numCols; c++ {
-			w := (availContentW * naturalW[c]) / max(1, sumNatural)
-			if w < 4 {
-				w = 4
+		// Shrink widest columns iteratively (water-filling) so total width equals availContentW exactly
+		copy(colW, naturalW)
+		curSum := sumNatural
+		minColW := max(2, min(4, availContentW/max(1, numCols)))
+		for curSum > availContentW {
+			maxIdx := -1
+			maxVal := minColW
+			for c := 0; c < numCols; c++ {
+				if colW[c] > maxVal {
+					maxVal = colW[c]
+					maxIdx = c
+				}
 			}
-			if c == numCols-1 {
-				w = max(4, availContentW-used)
+			if maxIdx == -1 {
+				break
 			}
-			colW[c] = w
-			used += w
+			colW[maxIdx]--
+			curSum--
 		}
 	}
 
@@ -616,6 +639,36 @@ func (r *MarkdownRenderer) renderTable(t *extast.Table) string {
 		return sb.String()
 	}
 
+	wrapCellLines := func(text string, width int) []string {
+		if width <= 0 {
+			return []string{""}
+		}
+		if lipgloss.Width(text) <= width {
+			return []string{text}
+		}
+		wrapped := strings.Split(ansi.Wordwrap(text, width, " /"), "\n")
+		maxLinesPerCell := 2
+		if r.width < 64 {
+			maxLinesPerCell = 1
+		}
+		if len(wrapped) > maxLinesPerCell {
+			tail := strings.Join(wrapped[maxLinesPerCell-1:], " ")
+			wrapped = append(wrapped[:maxLinesPerCell-1], tail)
+		}
+		for i, line := range wrapped {
+			line = strings.TrimSpace(line)
+			if lipgloss.Width(line) > width {
+				dots := ".."
+				if width <= 2 {
+					dots = ""
+				}
+				line = ansi.Truncate(line, width, dots)
+			}
+			wrapped[i] = line
+		}
+		return wrapped
+	}
+
 	formatCellLine := func(text string, width int, align extast.Alignment, bgHex, fgHex string, bold bool) string {
 		bgSeq := bgAnsiHex(bgHex)
 		fgSeq := fgAnsiHex(fgHex)
@@ -625,11 +678,16 @@ func (r *MarkdownRenderer) renderTable(t *extast.Table) string {
 		}
 		reinject := "\x1b[0m" + bgSeq + fgSeq + boldSeq
 
-		visW := lipgloss.Width(text)
-		padTotal := width - visW
-		if padTotal < 0 {
-			padTotal = 0
+		if lipgloss.Width(text) > width {
+			dots := ".."
+			if width <= 2 {
+				dots = ""
+			}
+			text = ansi.Truncate(text, width, dots)
 		}
+
+		visW := lipgloss.Width(text)
+		padTotal := max(0, width-visW)
 
 		leftPad := 0
 		rightPad := padTotal
@@ -650,23 +708,41 @@ func (r *MarkdownRenderer) renderTable(t *extast.Table) string {
 			"\x1b[0m"
 	}
 
-	renderRowCells := func(cells []string, bgHex, fgHex string, bold bool, isHeader bool) string {
-		var sb strings.Builder
-		borderCellBg := bgAnsiHex(bgHex)
-		sb.WriteString(borderCellBg + borderFg + "│\x1b[0m")
+	renderRowCells := func(cells []string, bgHex, fgHex string, bold bool, isHeader bool) []string {
+		colLines := make([][]string, numCols)
+		rowHeight := 1
 		for c := 0; c < numCols; c++ {
 			cellTxt := ""
 			if c < len(cells) {
 				cellTxt = cells[c]
 			}
-			align := alignments[c]
-			if isHeader && align == extast.AlignNone {
-				align = extast.AlignLeft
+			lines := wrapCellLines(cellTxt, colW[c])
+			colLines[c] = lines
+			if len(lines) > rowHeight {
+				rowHeight = len(lines)
 			}
-			sb.WriteString(formatCellLine(cellTxt, colW[c], align, bgHex, fgHex, bold))
-			sb.WriteString(borderCellBg + borderFg + "│\x1b[0m")
 		}
-		return sb.String()
+
+		borderCellBg := bgAnsiHex(bgHex)
+		renderedLines := make([]string, 0, rowHeight)
+		for lineIdx := 0; lineIdx < rowHeight; lineIdx++ {
+			var sb strings.Builder
+			sb.WriteString(borderCellBg + borderFg + "│\x1b[0m")
+			for c := 0; c < numCols; c++ {
+				seg := ""
+				if lineIdx < len(colLines[c]) {
+					seg = colLines[c][lineIdx]
+				}
+				align := alignments[c]
+				if isHeader && align == extast.AlignNone {
+					align = extast.AlignLeft
+				}
+				sb.WriteString(formatCellLine(seg, colW[c], align, bgHex, fgHex, bold))
+				sb.WriteString(borderCellBg + borderFg + "│\x1b[0m")
+			}
+			renderedLines = append(renderedLines, sb.String())
+		}
+		return renderedLines
 	}
 
 	// Top border
@@ -674,7 +750,7 @@ func (r *MarkdownRenderer) renderTable(t *extast.Table) string {
 
 	// Header row
 	if len(headers) > 0 {
-		out = append(out, renderRowCells(headers, r.palette.TableHeaderBg, r.palette.TableHeaderFg, true, true))
+		out = append(out, renderRowCells(headers, r.palette.TableHeaderBg, r.palette.TableHeaderFg, true, true)...)
 		out = append(out, drawHorizBorder("├", "┼", "┤", "─"))
 	}
 
@@ -684,7 +760,7 @@ func (r *MarkdownRenderer) renderTable(t *extast.Table) string {
 		if rowIdx%2 == 1 {
 			rowBg = r.palette.TableEvenBg
 		}
-		out = append(out, renderRowCells(row, rowBg, r.palette.Foreground, false, false))
+		out = append(out, renderRowCells(row, rowBg, r.palette.Foreground, false, false)...)
 	}
 
 	// Bottom border

@@ -6,7 +6,6 @@ import (
 	"os"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/sweetfish329/marp-tui/internal/image"
 	"github.com/sweetfish329/marp-tui/internal/ui"
 )
 
@@ -16,13 +15,11 @@ func main() {
 	var (
 		themeFlag = flag.String("theme", "", "Override Marp theme (default, gaia, uncover)")
 		fullFlag  = flag.Bool("full", false, "Start in fullscreen mode (fullbleed)")
-		protoFlag = flag.String("image-protocol", "auto", "Image rendering protocol (auto, halfblock, kitty, iterm2, sixel)")
 		verFlag   = flag.Bool("version", false, "Print version and exit")
 	)
 
 	flag.StringVar(themeFlag, "t", "", "Override Marp theme (shorthand)")
 	flag.BoolVar(fullFlag, "f", false, "Start in fullscreen mode (shorthand)")
-	flag.StringVar(protoFlag, "p", "auto", "Image protocol (shorthand)")
 	flag.BoolVar(verFlag, "v", false, "Print version (shorthand)")
 
 	flag.Usage = func() {
@@ -40,7 +37,6 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  b                      Open Markdown file selector\n")
 		fmt.Fprintf(os.Stderr, "  t                      Cycle theme\n")
 		fmt.Fprintf(os.Stderr, "  f                      Toggle 16:9 card / Fullscreen\n")
-		fmt.Fprintf(os.Stderr, "  i                      Toggle image protocol\n")
 		fmt.Fprintf(os.Stderr, "  r                      Reload presentation\n")
 		fmt.Fprintf(os.Stderr, "  ?                      Keyboard shortcuts help\n")
 		fmt.Fprintf(os.Stderr, "  q, Ctrl+C              Quit\n")
@@ -67,7 +63,6 @@ func main() {
 		FilePath:      targetPath,
 		ThemeOverride: *themeFlag,
 		FullScreen:    *fullFlag,
-		ImageProtocol: image.Protocol(*protoFlag),
 	}
 
 	model, err := ui.NewModel(cfg)

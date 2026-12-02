@@ -14,7 +14,6 @@ var DefaultKeyHelp = []KeyHelpItem{
 	{Key: "b", Desc: "Open Markdown file selector"},
 	{Key: "t", Desc: "Cycle theme (default/gaia/uncover)"},
 	{Key: "f", Desc: "Toggle 16:9 card / Fullscreen"},
-	{Key: "i", Desc: "Toggle image rendering mode"},
 	{Key: "r", Desc: "Manual reload"},
 	{Key: "?", Desc: "Toggle help overlay"},
 	{Key: "q / Ctrl+C", Desc: "Quit"},
