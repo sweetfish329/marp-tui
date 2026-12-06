@@ -231,6 +231,11 @@ theme: default
 
 	for _, dims := range [][2]int{{120, 29}, {80, 24}} {
 		out := sr.RenderSlide(slides[0], 1, dims[0], dims[1], false, "")
+		for _, want := range []string{"Feature", "marp-tui", "16:9 Aspect Ratio", "Marp Split Background", "Chroma 24-bit", "Partial"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("[%dx%d] expected table output to contain %q", dims[0], dims[1], want)
+			}
+		}
 		lines := strings.Split(out, "\n")
 		expectedWidth := dims[0]
 		for i, l := range lines {
@@ -500,5 +505,89 @@ marp: true
 	s3, _ := sr.RenderSlideWithStep(slides[0], 1, 80, 24, false, "", 3)
 	if !strings.Contains(s3, "Alpha") || !strings.Contains(s3, "Beta") || !strings.Contains(s3, "Gamma") {
 		t.Errorf("expected step 3 to reveal all fragment items")
+	}
+}
+
+func TestMathRawHTMLHeaderMarkdownAndMultipleBg(t *testing.T) {
+	tmpDir := t.TempDir()
+	imgPath := filepath.Join(tmpDir, "tile.png")
+	rgba := stdimage.NewRGBA(stdimage.Rect(0, 0, 80, 80))
+	for y := 0; y < 80; y++ {
+		for x := 0; x < 80; x++ {
+			rgba.SetRGBA(x, y, color.RGBA{R: 120, G: 200, B: 90, A: 255})
+		}
+	}
+	f, err := os.Create(imgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = png.Encode(f, rgba)
+	f.Close()
+
+	doc := `---
+marp: true
+size: 4:3
+paginate: true
+header: "**Bold Header** :rocket:"
+footer: "*Italic Footer*"
+---
+<!-- _paginate: hold -->
+# <!-- fit --> Fit Title
+
+Formula: $E = mc^2$ and $\alpha + \beta \leq \infty$
+
+$$
+\frac{a}{b} = \sqrt{x}
+$$
+
+Line1<br>Line2 <mark>Marked</mark> H<sub>2</sub>O x<sup>2</sup> <span style="color: #ff0000">Red</span>
+
+---
+![bg right:40% vertical grayscale](tile.png)
+![bg right sepia](tile.png)
+
+# Multi Bg Slide
+
+---
+![bg](tile.png)
+`
+	p := parser.NewMarpParser()
+	slides, err := p.Parse(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(slides) != 3 {
+		t.Fatalf("expected 3 slides, got %d", len(slides))
+	}
+
+	imgR := image.NewImageRendererWithProtocol(tmpDir, image.ProtocolHalfBlock)
+	sr := NewSlideRenderer(imgR)
+
+	out0 := sr.RenderSlide(slides[0], len(slides), 100, 32, false, "")
+	for _, want := range []string{"Bold Header", "🚀", "Italic Footer", "mc²", "α + β ≤ ∞", "a/b = √x", "Line1", "Line2", "Marked", "H₂O", "x²", "Red"} {
+		if !strings.Contains(out0, want) {
+			t.Errorf("slide 0 output missing expected content %q", want)
+		}
+	}
+
+	// Multiple vertical split bg images in Kitty mode should produce 2 graphic overlays
+	imgRKitty := image.NewImageRendererWithProtocol(tmpDir, image.ProtocolKitty)
+	imgRKitty.SetCellSize(10, 20)
+	srKitty := NewSlideRenderer(imgRKitty)
+
+	_, overlaysFit := srKitty.RenderSlideWithOverlays(slides[0], len(slides), 100, 32, false, "")
+	if len(overlaysFit) != 1 {
+		t.Errorf("expected 1 fit heading overlay on slide 0, got %d", len(overlaysFit))
+	}
+
+	_, overlaysMulti := srKitty.RenderSlideWithOverlays(slides[1], len(slides), 100, 32, false, "")
+	if len(overlaysMulti) < 3 {
+		t.Errorf("expected heading + 2 stacked bg overlays on slide 1, got %d", len(overlaysMulti))
+	}
+
+	// Image-only full-bg slide (![bg](tile.png)) should render full-slide overlay
+	_, overlaysFullBg := srKitty.RenderSlideWithOverlays(slides[2], len(slides), 100, 32, false, "")
+	if len(overlaysFullBg) != 1 {
+		t.Errorf("expected 1 full-slide background overlay on image-only slide, got %d", len(overlaysFullBg))
 	}
 }

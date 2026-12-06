@@ -12,10 +12,12 @@ import (
 	"github.com/alecthomas/chroma/v3/lexers"
 	"github.com/alecthomas/chroma/v3/styles"
 	"github.com/sweetfish329/marp-tui/internal/image"
+	"github.com/sweetfish329/marp-tui/internal/parser"
 	"github.com/sweetfish329/marp-tui/internal/theme"
 	"github.com/yuin/goldmark/v2/ast"
 	"github.com/yuin/goldmark/v2/extension"
 	extast "github.com/yuin/goldmark/v2/extension/ast"
+	goldmarkparser "github.com/yuin/goldmark/v2/parser"
 )
 
 func init() {
@@ -62,6 +64,10 @@ type MarkdownRenderer struct {
 	fragmentStep         int // -1 shows all items; >=0 shows up to fragmentStep fragmented items
 	fragmentSeen         int
 	matchHeadingImageBox bool
+	fitHeadings          map[int]bool
+	headingIdx           int
+	subMode              bool
+	supMode              bool
 }
 
 // NewMarkdownRenderer creates a new renderer with the given palette and content width.
@@ -98,6 +104,11 @@ func (r *MarkdownRenderer) SetFragmentStep(step int) {
 // so transition animations keep identical slide geometry without coarse HalfBlock text.
 func (r *MarkdownRenderer) SetMatchHeadingImageBox(match bool) {
 	r.matchHeadingImageBox = match
+}
+
+// SetFitHeadings specifies which 0-based headings in the slide carry Marp's <!-- fit --> directive.
+func (r *MarkdownRenderer) SetFitHeadings(fits map[int]bool) {
+	r.fitHeadings = fits
 }
 
 func fgAnsiHex(hex string) string {
@@ -142,6 +153,9 @@ func (r *MarkdownRenderer) restoreAnsi() string {
 func (r *MarkdownRenderer) RenderNode(node ast.Node, source []byte) string {
 	r.source = source
 	r.fragmentSeen = 0
+	r.headingIdx = 0
+	r.subMode = false
+	r.supMode = false
 	var blocks []string
 
 	for child := range node.Children() {
@@ -170,6 +184,8 @@ func (r *MarkdownRenderer) renderBlock(node ast.Node) string {
 		return r.renderThematicBreak()
 	case *extast.Table:
 		return r.renderTable(n)
+	case *ast.HTMLBlock:
+		return r.renderHTMLBlock(n)
 	default:
 		return r.renderInlines(node)
 	}
@@ -203,6 +219,10 @@ func (r *MarkdownRenderer) extractHeadingSpans(node ast.Node, bold bool) []Headi
 }
 
 func (r *MarkdownRenderer) renderHeading(h *ast.Heading) string {
+	idx := r.headingIdx
+	r.headingIdx++
+	isFit := r.fitHeadings != nil && r.fitHeadings[idx]
+
 	r.inHeading = true
 	text := r.renderInlines(h)
 	r.inHeading = false
@@ -224,12 +244,12 @@ func (r *MarkdownRenderer) renderHeading(h *ast.Heading) string {
 		ruleColor = r.palette.Muted
 	}
 
-	centered := r.isLead || r.isUncover
+	centered := r.isLead || r.isUncover || isFit
 
 	// When a pixel-layer graphics protocol (Sixel, Kitty/Ghostty, iTerm2) is active,
-	// automatically render enlarged vector font headings for slide titles (H1-H3)
+	// automatically render enlarged vector font headings for slide titles (H1-H3, or any <!-- fit --> heading)
 	// with the same visual decorations as text headings (left accent bar, rules, lead bars, bold highlight).
-	if r.imgRenderer != nil && r.imgRenderer.IsOverlayProtocol() && h.Level <= 3 {
+	if r.imgRenderer != nil && r.imgRenderer.IsOverlayProtocol() && (h.Level <= 3 || isFit) {
 		opts := HeadingImageOptions{
 			Spans:       r.extractHeadingSpans(h, false),
 			Level:       h.Level,
@@ -240,6 +260,7 @@ func (r *MarkdownRenderer) renderHeading(h *ast.Heading) string {
 			BgHex:       r.palette.Background,
 			Center:      centered,
 			ShowLeftBar: !centered,
+			Fit:         isFit,
 		}
 		if imgStr, boxCellsW, ok := RenderHeadingImageStyled(r.imgRenderer, opts); ok {
 			return r.decorateHeading(h.Level, imgStr, boxCellsW, centered, accentColor, ruleColor)
@@ -251,7 +272,7 @@ func (r *MarkdownRenderer) renderHeading(h *ast.Heading) string {
 		Bold(true)
 
 	padHeadingBox := func(rendered string) string {
-		if !r.matchHeadingImageBox || !IsHeadingImageEnabled() || h.Level > 3 {
+		if !r.matchHeadingImageBox || !IsHeadingImageEnabled() || (h.Level > 3 && !isFit) {
 			return rendered
 		}
 		targetH := headingCellHeight(h.Level, r.width, r.height)
@@ -314,7 +335,39 @@ func (r *MarkdownRenderer) decorateHeading(level int, content string, barContent
 	}
 }
 
+func (r *MarkdownRenderer) extractParagraphRawText(p *ast.Paragraph) (string, bool) {
+	var sb strings.Builder
+	for child := range p.Children() {
+		t, ok := child.(*ast.Text)
+		if !ok {
+			return "", false
+		}
+		sb.WriteString(t.Value.Value(r.source))
+		if t.SoftLineBreak() || t.HardLineBreak() {
+			sb.WriteByte('\n')
+		}
+	}
+	return sb.String(), true
+}
+
 func (r *MarkdownRenderer) renderParagraph(p *ast.Paragraph) string {
+	// Check for display math block ($$ ... $$)
+	if rawText, onlyText := r.extractParagraphRawText(p); onlyText {
+		if mathExpr, isMath := extractBlockMath(rawText); isMath {
+			formatted := formatLatexMath(mathExpr)
+			accent := r.palette.Primary
+			if accent == "" {
+				accent = r.baseFgHex()
+			}
+			mathStyle := lipgloss.NewStyle().
+				Foreground(lipgloss.Color(accent)).
+				Italic(true).
+				Width(r.width).
+				Align(lipgloss.Center)
+			return mathStyle.Render(formatted)
+		}
+	}
+
 	// Check whether the paragraph contains any inline image nodes.
 	// Image escape sequences (Kitty/Sixel/iTerm2) and multi-row HalfBlock art must not be
 	// passed through lipgloss Width() wrapping, which can corrupt escape streams or layout.
@@ -442,17 +495,58 @@ func parseMarpImageSize(alt string, slideW, slideH int) (int, int) {
 	return targetW, targetH
 }
 
+func parseMarpImageAlign(alt string) string {
+	for _, tok := range strings.Fields(alt) {
+		switch strings.ToLower(tok) {
+		case "left":
+			return "left"
+		case "center":
+			return "center"
+		case "right":
+			return "right"
+		}
+	}
+	return ""
+}
+
+func toImageFilter(spec parser.ImageFilterSpec) image.ImageFilter {
+	return image.ImageFilter{
+		Opacity:    spec.Opacity,
+		Brightness: spec.Brightness,
+		Blur:       spec.Blur,
+		Contrast:   spec.Contrast,
+		Grayscale:  spec.Grayscale,
+		Sepia:      spec.Sepia,
+		Invert:     spec.Invert,
+		Saturate:   spec.Saturate,
+		HueRotate:  spec.HueRotate,
+	}
+}
+
 func (r *MarkdownRenderer) renderImageBlock(n *ast.Image, centerStandalone bool) string {
 	url := n.Destination.Value(r.source)
 	alt := strings.TrimSpace(r.renderInlines(n))
 
 	if r.imgRenderer != nil {
 		maxW, maxH := parseMarpImageSize(alt, r.width, r.height)
-		rendered, usedW, usedH, err := r.imgRenderer.RenderFitted(url, maxW, maxH, r.palette.Background)
+		imgFilter := toImageFilter(parser.ParseImageFilterTokens(strings.Fields(alt)))
+		rendered, usedW, usedH, err := r.imgRenderer.RenderFittedWithFilter(url, maxW, maxH, r.palette.Background, imgFilter)
 		if err == nil && rendered != "" {
+			align := parseMarpImageAlign(alt)
 			leftCols := 0
-			if (centerStandalone || r.isLead || r.isUncover || r.palette.CenterContent) && usedW > 0 && usedW < r.width {
-				leftCols = (r.width - usedW) / 2
+			if usedW > 0 && usedW < r.width {
+				switch align {
+				case "left":
+					leftCols = 0
+				case "right":
+					leftCols = r.width - usedW
+				case "center":
+					leftCols = (r.width - usedW) / 2
+				default:
+					if centerStandalone || r.isLead || r.isUncover || r.palette.CenterContent {
+						leftCols = (r.width - usedW) / 2
+					}
+				}
 			}
 
 			if r.imgRenderer.IsOverlayProtocol() {
@@ -786,26 +880,50 @@ func (r *MarkdownRenderer) renderTable(t *extast.Table) string {
 		return strings.ReplaceAll(fixed, "\x1b[m", reinject)
 	}
 
+	collectRow := func(tr *extast.TableRow) {
+		var rowNodes []ast.Node
+		for cell := range tr.Children() {
+			rowNodes = append(rowNodes, cell)
+		}
+		rawRows = append(rawRows, rowNodes)
+	}
+
+	collectHeaderCells := func(container ast.Node) {
+		for cell := range container.Children() {
+			if tc, ok := cell.(*extast.TableCell); ok {
+				alignments = append(alignments, tc.Alignment)
+			} else {
+				alignments = append(alignments, extast.AlignNone)
+			}
+			headers = append(headers, reinjectCellStyle(r.renderInlines(cell), r.palette.TableHeaderBg, r.palette.TableHeaderFg, true))
+		}
+	}
+
 	for child := range t.Children() {
-		if th, ok := child.(*extast.TableHeader); ok {
+		switch node := child.(type) {
+		case *extast.TableHeader:
 			r.activeBgHex = r.palette.TableHeaderBg
 			r.activeFgHex = r.palette.TableHeaderFg
-			for cell := range th.Children() {
-				if tc, ok := cell.(*extast.TableCell); ok {
-					alignments = append(alignments, tc.Alignment)
-				} else {
-					alignments = append(alignments, extast.AlignNone)
+			hasRowChild := false
+			for hChild := range node.Children() {
+				if hr, ok := hChild.(*extast.TableRow); ok {
+					hasRowChild = true
+					collectHeaderCells(hr)
 				}
-				headers = append(headers, reinjectCellStyle(r.renderInlines(cell), r.palette.TableHeaderBg, r.palette.TableHeaderFg, true))
+			}
+			if !hasRowChild {
+				collectHeaderCells(node)
 			}
 			r.activeBgHex = ""
 			r.activeFgHex = ""
-		} else if tr, ok := child.(*extast.TableRow); ok {
-			var rowNodes []ast.Node
-			for cell := range tr.Children() {
-				rowNodes = append(rowNodes, cell)
+		case *extast.TableBody:
+			for bChild := range node.Children() {
+				if tr, ok := bChild.(*extast.TableRow); ok {
+					collectRow(tr)
+				}
 			}
-			rawRows = append(rawRows, rowNodes)
+		case *extast.TableRow:
+			collectRow(node)
 		}
 	}
 
@@ -899,6 +1017,17 @@ func (r *MarkdownRenderer) renderInline(node ast.Node) string {
 	switch n := node.(type) {
 	case *ast.Text:
 		txt := sanitizeTerminalText(n.Value.Value(r.source))
+		if r.supMode {
+			txt = toSuperscript(txt)
+		} else if r.subMode {
+			txt = toSubscript(txt)
+		} else if strings.Contains(txt, "$") {
+			accent := r.palette.Primary
+			if accent == "" {
+				accent = r.baseFgHex()
+			}
+			txt = renderInlineMathInText(txt, fgAnsiHex(accent)+"\x1b[3m", r.restoreAnsi())
+		}
 		if n.HardLineBreak() || n.SoftLineBreak() {
 			txt += "\n"
 		}
@@ -952,9 +1081,310 @@ func (r *MarkdownRenderer) renderInline(node ast.Node) string {
 		content := r.renderInlines(n)
 		return "\x1b[9m" + content + r.restoreAnsi()
 
+	case *ast.RawHTML:
+		return r.renderRawHTMLTag(n.Value.Value(r.source))
+
 	default:
 		return r.renderInlines(node)
 	}
+}
+
+func (r *MarkdownRenderer) renderHTMLBlock(n *ast.HTMLBlock) string {
+	raw := strings.TrimSpace(n.Value.Str(r.source))
+	if raw == "" {
+		return ""
+	}
+	lower := strings.ToLower(raw)
+	// Ignore <style> or <script> blocks entirely
+	if strings.HasPrefix(lower, "<style") || strings.HasPrefix(lower, "<script") || strings.HasPrefix(lower, "<!--") {
+		return ""
+	}
+	if lower == "<hr>" || lower == "<hr/>" || lower == "<hr />" {
+		return r.renderThematicBreak()
+	}
+
+	// Detect explicit center alignment (e.g. <center> or style="text-align: center")
+	centered := r.isLead || r.isUncover ||
+		strings.Contains(lower, "<center") ||
+		strings.Contains(lower, "text-align:center") ||
+		strings.Contains(lower, "text-align: center")
+
+	rendered := r.renderHTMLFragment(raw)
+	if strings.TrimSpace(rendered) == "" {
+		return ""
+	}
+	style := lipgloss.NewStyle().
+		Foreground(lipgloss.Color(r.baseFgHex())).
+		Width(r.width)
+	if centered {
+		style = style.Align(lipgloss.Center)
+	}
+	return style.Render(rendered)
+}
+
+// renderHTMLFragment processes a raw HTML snippet by converting supported inline tags to ANSI styles
+// and rendering inner text/math cleanly.
+func (r *MarkdownRenderer) renderHTMLFragment(raw string) string {
+	var sb strings.Builder
+	i := 0
+	n := len(raw)
+	for i < n {
+		if raw[i] == '<' {
+			end := strings.IndexByte(raw[i:], '>')
+			if end != -1 {
+				tag := raw[i : i+end+1]
+				sb.WriteString(r.renderRawHTMLTag(tag))
+				i += end + 1
+				continue
+			}
+		}
+		next := strings.IndexByte(raw[i:], '<')
+		var seg string
+		if next == -1 {
+			seg = raw[i:]
+			i = n
+		} else {
+			seg = raw[i : i+next]
+			i += next
+		}
+		seg = sanitizeTerminalText(seg)
+		if r.supMode {
+			seg = toSuperscript(seg)
+		} else if r.subMode {
+			seg = toSubscript(seg)
+		} else if strings.Contains(seg, "$") {
+			accent := r.palette.Primary
+			if accent == "" {
+				accent = r.baseFgHex()
+			}
+			seg = renderInlineMathInText(seg, fgAnsiHex(accent)+"\x1b[3m", r.restoreAnsi())
+		}
+		sb.WriteString(seg)
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+// renderRawHTMLTag converts common HTML tags used in Marp slides into ANSI escape sequences.
+func (r *MarkdownRenderer) renderRawHTMLTag(rawTag string) string {
+	tag := strings.TrimSpace(rawTag)
+	if !strings.HasPrefix(tag, "<") || !strings.HasSuffix(tag, ">") {
+		return ""
+	}
+	inner := strings.TrimSpace(tag[1 : len(tag)-1])
+	if inner == "" || strings.HasPrefix(inner, "!--") {
+		return ""
+	}
+	isClose := strings.HasPrefix(inner, "/")
+	if isClose {
+		inner = strings.TrimSpace(inner[1:])
+	}
+	inner = strings.TrimSuffix(inner, "/")
+	inner = strings.TrimSpace(inner)
+
+	name := inner
+	attrs := ""
+	if sp := strings.IndexAny(inner, " \t\r\n"); sp != -1 {
+		name = inner[:sp]
+		attrs = inner[sp+1:]
+	}
+	name = strings.ToLower(strings.TrimSpace(name))
+
+	if isClose {
+		switch name {
+		case "sup":
+			r.supMode = false
+			return ""
+		case "sub":
+			r.subMode = false
+			return ""
+		case "b", "strong", "i", "em", "u", "ins", "s", "del", "strike", "mark", "code", "kbd", "span", "font":
+			return r.restoreAnsi()
+		case "p", "div", "li":
+			return "\n"
+		default:
+			return ""
+		}
+	}
+
+	switch name {
+	case "br":
+		return "\n"
+	case "hr":
+		return "\n" + r.renderThematicBreak() + "\n"
+	case "b", "strong":
+		return "\x1b[1m"
+	case "i", "em":
+		return "\x1b[3m"
+	case "u", "ins":
+		return "\x1b[4m"
+	case "s", "del", "strike":
+		return "\x1b[9m"
+	case "sup":
+		r.supMode = true
+		return ""
+	case "sub":
+		r.subMode = true
+		return ""
+	case "mark":
+		// High-contrast highlight badge
+		if r.palette.IsDark {
+			return bgAnsiHex("#FACC15") + fgAnsiHex("#111827")
+		}
+		return bgAnsiHex("#FEF08A") + fgAnsiHex("#1F2937")
+	case "code", "kbd":
+		bgHex := r.palette.InlineCodeBg
+		if bgHex == "" {
+			bgHex = r.palette.CodeBg
+		}
+		fgHex := r.palette.InlineCodeFg
+		if fgHex == "" {
+			fgHex = r.palette.Secondary
+		}
+		return bgAnsiHex(bgHex) + fgAnsiHex(fgHex)
+	case "span", "font", "div", "p":
+		return parseInlineHTMLStyleANSI(attrs)
+	default:
+		return ""
+	}
+}
+
+var namedCSSColors = map[string]string{
+	"black": "#000000", "white": "#FFFFFF", "red": "#EF4444", "green": "#22C55E",
+	"blue": "#3B82F6", "yellow": "#EAB308", "orange": "#F97316", "purple": "#A855F7",
+	"pink": "#EC4899", "cyan": "#06B6D4", "magenta": "#D946EF", "gray": "#6B7280",
+	"grey": "#6B7280", "silver": "#CBD5E1", "gold": "#F59E0B", "coral": "#FF7F50",
+	"tomato": "#FF6347", "teal": "#14B8A6", "indigo": "#6366F1", "crimson": "#DC143C",
+	"lime": "#84CC16", "navy": "#1E3A8A", "maroon": "#800000", "olive": "#808000",
+	"aqua": "#00FFFF", "skyblue": "#38BDF8", "violet": "#8B5CF6", "brown": "#A16207",
+}
+
+func resolveCSSColorHex(raw string) string {
+	s := strings.TrimSpace(strings.Trim(raw, `"'`))
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "#") {
+		h := s[1:]
+		if len(h) == 3 {
+			return fmt.Sprintf("#%c%c%c%c%c%c", h[0], h[0], h[1], h[1], h[2], h[2])
+		}
+		if len(h) == 6 {
+			return "#" + h
+		}
+	}
+	if hex, ok := namedCSSColors[strings.ToLower(s)]; ok {
+		return hex
+	}
+	return ""
+}
+
+func parseInlineHTMLStyleANSI(attrs string) string {
+	if strings.TrimSpace(attrs) == "" {
+		return ""
+	}
+	var seq strings.Builder
+	lower := strings.ToLower(attrs)
+
+	// <font color="...">
+	if idx := strings.Index(lower, "color="); idx != -1 {
+		val := extractHTMLAttrValue(attrs[idx+len("color="):])
+		if hex := resolveCSSColorHex(val); hex != "" {
+			seq.WriteString(fgAnsiHex(hex))
+		}
+	}
+
+	// style="color: ...; background-color: ...; font-weight: bold"
+	if idx := strings.Index(lower, "style="); idx != -1 {
+		styleVal := extractHTMLAttrValue(attrs[idx+len("style="):])
+		for _, decl := range strings.Split(styleVal, ";") {
+			colon := strings.IndexByte(decl, ':')
+			if colon <= 0 {
+				continue
+			}
+			prop := strings.ToLower(strings.TrimSpace(decl[:colon]))
+			val := strings.TrimSpace(decl[colon+1:])
+			switch prop {
+			case "color":
+				if hex := resolveCSSColorHex(val); hex != "" {
+					seq.WriteString(fgAnsiHex(hex))
+				}
+			case "background", "background-color":
+				if hex := resolveCSSColorHex(val); hex != "" {
+					seq.WriteString(bgAnsiHex(hex))
+				}
+			case "font-weight":
+				if strings.EqualFold(val, "bold") || val >= "600" {
+					seq.WriteString("\x1b[1m")
+				}
+			case "font-style":
+				if strings.EqualFold(val, "italic") {
+					seq.WriteString("\x1b[3m")
+				}
+			case "text-decoration":
+				vLower := strings.ToLower(val)
+				if strings.Contains(vLower, "underline") {
+					seq.WriteString("\x1b[4m")
+				}
+				if strings.Contains(vLower, "line-through") {
+					seq.WriteString("\x1b[9m")
+				}
+			}
+		}
+	}
+
+	return seq.String()
+}
+
+func extractHTMLAttrValue(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if s[0] == '"' || s[0] == '\'' {
+		quote := s[0]
+		if end := strings.IndexByte(s[1:], quote); end != -1 {
+			return s[1 : 1+end]
+		}
+		return s[1:]
+	}
+	if sp := strings.IndexAny(s, " \t\r\n"); sp != -1 {
+		return s[:sp]
+	}
+	return s
+}
+
+var inlineMDParser = goldmarkparser.New(
+	goldmarkparser.WithExtensions(
+		extension.NewGFMParser(),
+		extension.NewTypographerParser(),
+	),
+)
+
+// RenderInlineMarkdown renders a short single-line Markdown snippet (such as Marp header/footer)
+// with inline formatting (**bold**, *italic*, `code`, ~~strike~~, links, inline math, HTML tags).
+func RenderInlineMarkdown(text string, pal theme.Palette, baseFgHex string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	src := []byte(text)
+	doc := inlineMDParser.Parse(src)
+	r := NewMarkdownRenderer(pal, nil, 256, false)
+	r.source = src
+	r.activeFgHex = baseFgHex
+
+	var parts []string
+	for child := range doc.Children() {
+		rendered := r.renderInlines(child)
+		rendered = strings.ReplaceAll(rendered, "\n", " ")
+		if strings.TrimSpace(rendered) != "" {
+			parts = append(parts, rendered)
+		}
+	}
+	if len(parts) == 0 {
+		return fgAnsiHex(baseFgHex) + text + "\x1b[0m"
+	}
+	return fgAnsiHex(baseFgHex) + strings.Join(parts, " ") + "\x1b[0m"
 }
 
 func sanitizeTerminalText(s string) string {

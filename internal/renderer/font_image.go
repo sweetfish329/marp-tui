@@ -48,6 +48,7 @@ type HeadingImageOptions struct {
 	BgHex       string
 	Center      bool
 	ShowLeftBar bool
+	Fit         bool
 }
 
 var (
@@ -425,7 +426,33 @@ func generateDecoratedHeadingImage(opts HeadingImageOptions, cellH, cellPxW, cel
 
 	adv := xfont.MeasureString(face, fullText)
 	textW := float64(adv) / 64.0
-	if textW > availableW && textW > 0 {
+	if opts.Fit && textW > 0 {
+		// Auto-scaling heading (<!-- fit -->): scale up or down to fill slide width
+		maxFitCellH := cellH
+		if opts.ContentH > 0 {
+			maxFitCellH = max(cellH, min(9, int(math.Round(float64(opts.ContentH)*0.34))))
+		} else {
+			maxFitCellH = max(cellH, 7)
+		}
+		maxFontPx := float64(maxFitCellH*cellPxH) * 0.72
+		scale := availableW / textW
+		targetFont := min(maxFontPx, max(10.0, fontSize*scale))
+		if math.Abs(targetFont-fontSize) > 0.5 {
+			if scaledFace, ok := newHeadingFace(targetFont); ok {
+				_ = face.Close()
+				face = scaledFace
+				fontSize = targetFont
+				adv = xfont.MeasureString(face, fullText)
+				textW = float64(adv) / 64.0
+				// Adjust canvas cell height to accommodate enlarged auto-scaled glyphs
+				neededH := int(math.Ceil((fontSize / 0.72) / float64(cellPxH)))
+				if neededH > cellH {
+					cellH = min(maxFitCellH, neededH)
+					hPx = cellH * cellPxH
+				}
+			}
+		}
+	} else if textW > availableW && textW > 0 {
 		scale := availableW / textW
 		fontSize = math.Max(10.0, fontSize*scale)
 		if scaledFace, ok := newHeadingFace(fontSize); ok {
@@ -567,9 +594,9 @@ func RenderHeadingImageStyled(imgR *imgpkg.ImageRenderer, opts HeadingImageOptio
 		spanKey.WriteString(sp.Text)
 		spanKey.WriteByte('|')
 	}
-	cacheKey := fmt.Sprintf("%s|%d|%d|%d|%d|%d|%s|%s|%s|%t|%t|%s",
+	cacheKey := fmt.Sprintf("%s|%d|%d|%d|%d|%d|%s|%s|%s|%t|%t|%t|%s",
 		spanKey.String(), opts.Level, opts.MaxCellsW, targetCellH, cellPxW, cellPxH,
-		opts.FgHex, opts.AccentHex, opts.BgHex, opts.Center, opts.ShowLeftBar, proto)
+		opts.FgHex, opts.AccentHex, opts.BgHex, opts.Center, opts.ShowLeftBar, opts.Fit, proto)
 
 	headingRenderCacheMu.RLock()
 	if cached, ok := headingRenderCache[cacheKey]; ok {

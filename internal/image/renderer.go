@@ -230,12 +230,18 @@ func (r *ImageRenderer) GetCellSize() (int, int) {
 	return r.cellPxW, r.cellPxH
 }
 
-// ImageFilter configures optional Marp image filters (opacity, brightness, blur).
-// Zero values for Opacity and Brightness are treated as identity (1.0).
+// ImageFilter configures optional Marp CSS-like image filters.
+// Zero values for Opacity, Brightness, Contrast, and Saturate are treated as identity (1.0).
 type ImageFilter struct {
 	Opacity    float64
 	Brightness float64
 	Blur       float64
+	Contrast   float64
+	Grayscale  float64
+	Sepia      float64
+	Invert     float64
+	Saturate   float64
+	HueRotate  float64
 }
 
 func (f ImageFilter) normalized() ImageFilter {
@@ -255,13 +261,47 @@ func (f ImageFilter) normalized() ImageFilter {
 	} else if out.Blur > 20.0 {
 		out.Blur = 20.0
 	}
+	if out.Contrast <= 0 {
+		out.Contrast = 1.0
+	} else if out.Contrast > 3.0 {
+		out.Contrast = 3.0
+	}
+	if out.Grayscale < 0 {
+		out.Grayscale = 0
+	} else if out.Grayscale > 1.0 {
+		out.Grayscale = 1.0
+	}
+	if out.Sepia < 0 {
+		out.Sepia = 0
+	} else if out.Sepia > 1.0 {
+		out.Sepia = 1.0
+	}
+	if out.Invert < 0 {
+		out.Invert = 0
+	} else if out.Invert > 1.0 {
+		out.Invert = 1.0
+	}
+	if out.Saturate <= 0 {
+		out.Saturate = 1.0
+	} else if out.Saturate > 3.0 {
+		out.Saturate = 3.0
+	}
+	out.HueRotate = math.Mod(out.HueRotate, 360.0)
 	return out
 }
 
 // HasFilter reports whether any visual filter effect is active.
 func (f ImageFilter) HasFilter() bool {
 	n := f.normalized()
-	return n.Blur > 0.01 || n.Opacity < 0.999 || math.Abs(n.Brightness-1.0) > 0.001
+	return n.Blur > 0.01 ||
+		n.Opacity < 0.999 ||
+		math.Abs(n.Brightness-1.0) > 0.001 ||
+		math.Abs(n.Contrast-1.0) > 0.001 ||
+		n.Grayscale > 0.001 ||
+		n.Sepia > 0.001 ||
+		n.Invert > 0.001 ||
+		math.Abs(n.Saturate-1.0) > 0.001 ||
+		math.Abs(n.HueRotate) > 0.1
 }
 
 // CacheKey returns a stable key segment representing the filter parameters.
@@ -270,7 +310,8 @@ func (f ImageFilter) CacheKey() string {
 		return ""
 	}
 	n := f.normalized()
-	return fmt.Sprintf(":f(o=%.2f,b=%.2f,r=%.1f)", n.Opacity, n.Brightness, n.Blur)
+	return fmt.Sprintf(":f(o=%.2f,b=%.2f,r=%.1f,c=%.2f,g=%.2f,sp=%.2f,iv=%.2f,sa=%.2f,h=%.1f)",
+		n.Opacity, n.Brightness, n.Blur, n.Contrast, n.Grayscale, n.Sepia, n.Invert, n.Saturate, n.HueRotate)
 }
 
 // ClearCache invalidates both decoded source images and rendered terminal sequences,
@@ -360,6 +401,12 @@ func (r *ImageRenderer) fitImageCells(srcW, srcH, maxCellsW, maxCellsH int, prot
 // RenderFitted renders an image preserving its aspect ratio inside maxCellsW x maxCellsH,
 // returning the rendered escape sequence along with the exact occupied cell width and height.
 func (r *ImageRenderer) RenderFitted(imgURL string, maxCellsW, maxCellsH int, bgHex string) (string, int, int, error) {
+	return r.RenderFittedWithFilter(imgURL, maxCellsW, maxCellsH, bgHex, ImageFilter{})
+}
+
+// RenderFittedWithFilter renders an image preserving its aspect ratio with optional Marp filters,
+// returning the rendered escape sequence along with the exact occupied cell width and height.
+func (r *ImageRenderer) RenderFittedWithFilter(imgURL string, maxCellsW, maxCellsH int, bgHex string, filter ImageFilter) (string, int, int, error) {
 	if maxCellsW <= 0 || maxCellsH <= 0 {
 		return "", 0, 0, nil
 	}
@@ -375,13 +422,17 @@ func (r *ImageRenderer) RenderFitted(imgURL string, maxCellsW, maxCellsH int, bg
 	usedW, usedH := r.fitImageCells(bounds.Dx(), bounds.Dy(), maxCellsW, maxCellsH, proto)
 
 	cellPxW, cellPxH := r.GetCellSize()
-	cacheKey := fmt.Sprintf("fit:%s:%d:%d:%d:%d:%s:%s", imgURL, usedW, usedH, cellPxW, cellPxH, bgHex, proto)
+	cacheKey := fmt.Sprintf("fit:%s:%d:%d:%d:%d:%s:%s%s", imgURL, usedW, usedH, cellPxW, cellPxH, bgHex, proto, filter.CacheKey())
 	r.mu.RLock()
 	if cached, ok := r.cache[cacheKey]; ok {
 		r.mu.RUnlock()
 		return cached, usedW, usedH, nil
 	}
 	r.mu.RUnlock()
+
+	if filter.HasFilter() {
+		img = ApplyFilter(img, filter, bgHex)
+	}
 
 	rendered := r.renderByProtocol(img, usedW, usedH, bgHex, proto)
 
@@ -841,7 +892,8 @@ func blendAlpha(src color.Color, bg color.RGBA) (uint8, uint8, uint8) {
 	return uint8(outR + 0.5), uint8(outG + 0.5), uint8(outB + 0.5)
 }
 
-// ApplyFilter applies blur, brightness, and opacity blending against bgHex to an image.
+// ApplyFilter applies Marp CSS-like filters (blur, grayscale, sepia, saturate, hue-rotate,
+// invert, contrast, brightness, and opacity blending against bgHex) to an image.
 func ApplyFilter(src image.Image, filter ImageFilter, bgHex string) image.Image {
 	if src == nil || !filter.HasFilter() {
 		return src
@@ -861,11 +913,36 @@ func ApplyFilter(src image.Image, filter ImageFilter, bgHex string) image.Image 
 	}
 
 	bgCol := parseHex(bgHex)
+	hasGray := f.Grayscale > 0.001
+	hasSepia := f.Sepia > 0.001
+	hasSat := math.Abs(f.Saturate-1.0) > 0.001
+	hasHue := math.Abs(f.HueRotate) > 0.1
+	hasInvert := f.Invert > 0.001
+	hasContrast := math.Abs(f.Contrast-1.0) > 0.001
 	hasBright := math.Abs(f.Brightness-1.0) > 0.001
 	hasOpacity := f.Opacity < 0.999
-	if hasBright || hasOpacity {
+
+	if hasGray || hasSepia || hasSat || hasHue || hasInvert || hasContrast || hasBright || hasOpacity {
 		invOp := 1.0 - f.Opacity
 		bgR, bgG, bgB := float64(bgCol.R), float64(bgCol.G), float64(bgCol.B)
+
+		// Precompute CSS hue-rotate 3x3 matrix if active
+		var h00, h01, h02, h10, h11, h12, h20, h21, h22 float64
+		if hasHue {
+			rad := f.HueRotate * math.Pi / 180.0
+			cosA := math.Cos(rad)
+			sinA := math.Sin(rad)
+			h00 = 0.213 + cosA*0.787 - sinA*0.213
+			h01 = 0.715 - cosA*0.715 - sinA*0.715
+			h02 = 0.072 - cosA*0.072 + sinA*0.928
+			h10 = 0.213 - cosA*0.213 + sinA*0.143
+			h11 = 0.715 + cosA*0.285 + sinA*0.140
+			h12 = 0.072 - cosA*0.072 - sinA*0.283
+			h20 = 0.213 - cosA*0.213 - sinA*0.787
+			h21 = 0.715 - cosA*0.715 + sinA*0.715
+			h22 = 0.072 + cosA*0.928 + sinA*0.072
+		}
+
 		pix := rgba.Pix
 		for i := 0; i < len(pix); i += 4 {
 			if pix[i+3] == 0 {
@@ -874,11 +951,54 @@ func ApplyFilter(src image.Image, filter ImageFilter, bgHex string) image.Image 
 			r := float64(pix[i])
 			g := float64(pix[i+1])
 			bl := float64(pix[i+2])
-			if hasBright {
-				r = min(255.0, r*f.Brightness)
-				g = min(255.0, g*f.Brightness)
-				bl = min(255.0, bl*f.Brightness)
+
+			if hasGray {
+				lum := 0.2126*r + 0.7152*g + 0.0722*bl
+				invG := 1.0 - f.Grayscale
+				r = r*invG + lum*f.Grayscale
+				g = g*invG + lum*f.Grayscale
+				bl = bl*invG + lum*f.Grayscale
 			}
+			if hasSepia {
+				sr := min(255.0, 0.393*r+0.769*g+0.189*bl)
+				sg := min(255.0, 0.349*r+0.686*g+0.168*bl)
+				sb := min(255.0, 0.272*r+0.534*g+0.131*bl)
+				invS := 1.0 - f.Sepia
+				r = r*invS + sr*f.Sepia
+				g = g*invS + sg*f.Sepia
+				bl = bl*invS + sb*f.Sepia
+			}
+			if hasSat {
+				lum := 0.2126*r + 0.7152*g + 0.0722*bl
+				r = lum + (r-lum)*f.Saturate
+				g = lum + (g-lum)*f.Saturate
+				bl = lum + (bl-lum)*f.Saturate
+			}
+			if hasHue {
+				nr := h00*r + h01*g + h02*bl
+				ng := h10*r + h11*g + h12*bl
+				nb := h20*r + h21*g + h22*bl
+				r, g, bl = nr, ng, nb
+			}
+			if hasInvert {
+				invI := 1.0 - f.Invert
+				r = r*invI + (255.0-r)*f.Invert
+				g = g*invI + (255.0-g)*f.Invert
+				bl = bl*invI + (255.0-bl)*f.Invert
+			}
+			if hasContrast {
+				r = (r-127.5)*f.Contrast + 127.5
+				g = (g-127.5)*f.Contrast + 127.5
+				bl = (bl-127.5)*f.Contrast + 127.5
+			}
+			if hasBright {
+				r = r * f.Brightness
+				g = g * f.Brightness
+				bl = bl * f.Brightness
+			}
+			r = min(255.0, max(0.0, r))
+			g = min(255.0, max(0.0, g))
+			bl = min(255.0, max(0.0, bl))
 			if hasOpacity {
 				r = r*f.Opacity + bgR*invOp
 				g = g*f.Opacity + bgG*invOp

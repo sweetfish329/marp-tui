@@ -203,3 +203,155 @@ marp: true
 		t.Errorf("expected FragmentCount=2 (only '*' items), got %d", s.FragmentCount)
 	}
 }
+
+func TestHeadingDividerAndSeparatorVariants(t *testing.T) {
+	doc := `---
+marp: true
+headingDivider: 2
+---
+<!-- _class: lead -->
+# Cover Slide
+
+Intro text
+
+## Section 1
+
+Body 1
+
+### Subsection (should stay on Section 1)
+
+## Section 2
+
+Body 2
+____
+Manual Split Slide
+- - -
+Last Slide
+`
+	p := NewMarpParser()
+	slides, err := p.Parse(doc)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	if len(slides) != 5 {
+		t.Fatalf("expected 5 slides, got %d", len(slides))
+	}
+	if !slides[0].Directives.HasClass("lead") || !strings.Contains(slides[0].CleanContent, "# Cover Slide") {
+		t.Errorf("slide 0 should keep lead directive with cover heading: %+v", slides[0].CleanContent)
+	}
+	if !strings.Contains(slides[1].CleanContent, "### Subsection") {
+		t.Errorf("H3 should stay in Section 1 when headingDivider=2, got: %q", slides[1].CleanContent)
+	}
+	if !strings.Contains(slides[3].CleanContent, "Manual Split Slide") {
+		t.Errorf("expected ____ separator to split slide 3, got: %q", slides[3].CleanContent)
+	}
+	if !strings.Contains(slides[4].CleanContent, "Last Slide") {
+		t.Errorf("expected - - - separator to split slide 4, got: %q", slides[4].CleanContent)
+	}
+}
+
+func TestPaginateSkipAndHold(t *testing.T) {
+	doc := `---
+marp: true
+paginate: true
+---
+<!-- _paginate: skip -->
+# Cover
+
+---
+# Page One
+
+---
+<!-- _paginate: hold -->
+# Still Page One
+
+---
+# Page Two
+`
+	p := NewMarpParser()
+	slides, err := p.Parse(doc)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	if len(slides) != 4 {
+		t.Fatalf("expected 4 slides, got %d", len(slides))
+	}
+	if slides[0].ShowPaginate {
+		t.Errorf("slide 0 (skip) should not show paginate")
+	}
+	if !slides[1].ShowPaginate || slides[1].PageNumber != 1 || slides[1].PageTotal != 2 {
+		t.Errorf("slide 1 expected show=true page=1/2, got show=%v page=%d/%d", slides[1].ShowPaginate, slides[1].PageNumber, slides[1].PageTotal)
+	}
+	if !slides[2].ShowPaginate || slides[2].PageNumber != 1 || slides[2].PageTotal != 2 {
+		t.Errorf("slide 2 (hold) expected show=true page=1/2, got show=%v page=%d/%d", slides[2].ShowPaginate, slides[2].PageNumber, slides[2].PageTotal)
+	}
+	if !slides[3].ShowPaginate || slides[3].PageNumber != 2 || slides[3].PageTotal != 2 {
+		t.Errorf("slide 3 expected show=true page=2/2, got show=%v page=%d/%d", slides[3].ShowPaginate, slides[3].PageNumber, slides[3].PageTotal)
+	}
+}
+
+func TestTransitionSizeFitStyleAndEmoji(t *testing.T) {
+	doc := `---
+marp: true
+size: 4:3
+transition: fade 500ms
+header: "**Demo** :rocket:"
+---
+<style scoped>
+section { background: red; }
+</style>
+
+# <!-- fit --> Auto Fit :sparkles:
+
+Launch :rocket: and keep ` + "`:rocket:`" + ` literal.
+
+---
+<!-- _transition: slide-vertical 0.4s -->
+![bg left:40% vertical grayscale contrast:1.5 sepia:50% invert:20% saturate:1.8 hue-rotate:90deg](a.png)
+![bg left](b.png)
+
+# Second
+`
+	p := NewMarpParser()
+	slides, err := p.Parse(doc)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	if len(slides) != 2 {
+		t.Fatalf("expected 2 slides, got %d", len(slides))
+	}
+	s0 := slides[0]
+	if s0.Directives.Size != "4:3" {
+		t.Errorf("expected size 4:3, got %q", s0.Directives.Size)
+	}
+	if s0.Directives.Transition != "fade" || s0.Directives.TransitionDurationMs != 500 {
+		t.Errorf("expected fade 500ms, got %q %d", s0.Directives.Transition, s0.Directives.TransitionDurationMs)
+	}
+	if !strings.Contains(s0.Directives.Header, "🚀") {
+		t.Errorf("expected emoji expanded in header, got %q", s0.Directives.Header)
+	}
+	if !s0.FitHeadings[0] {
+		t.Errorf("expected heading 0 to be marked as fit")
+	}
+	if len(s0.Notes) != 0 {
+		t.Errorf("expected <!-- fit --> not to become speaker note, got %+v", s0.Notes)
+	}
+	if strings.Contains(s0.CleanContent, "background: red") {
+		t.Errorf("expected <style> block to be stripped, got %q", s0.CleanContent)
+	}
+	if !strings.Contains(s0.CleanContent, "✨") || !strings.Contains(s0.CleanContent, "🚀") || !strings.Contains(s0.CleanContent, "`:rocket:`") {
+		t.Errorf("unexpected emoji substitution result: %q", s0.CleanContent)
+	}
+
+	s1 := slides[1]
+	if s1.Directives.Transition != "slide-vertical" || s1.Directives.TransitionDurationMs != 400 {
+		t.Errorf("expected scoped slide-vertical 400ms, got %q %d", s1.Directives.Transition, s1.Directives.TransitionDurationMs)
+	}
+	if len(s1.BgImages) != 2 {
+		t.Fatalf("expected 2 bg images, got %d", len(s1.BgImages))
+	}
+	bg := s1.BgImages[0]
+	if !bg.Vertical || bg.Grayscale < 0.99 || bg.Contrast < 1.49 || bg.Sepia < 0.49 || bg.Invert < 0.19 || bg.Saturate < 1.79 || bg.HueRotate < 89 {
+		t.Errorf("unexpected extended bg filters: %+v", bg)
+	}
+}

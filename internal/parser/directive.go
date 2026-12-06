@@ -9,15 +9,26 @@ import (
 
 // Directives represents the styling and layout settings for a slide.
 type Directives struct {
-	Marp            bool     `yaml:"marp"`
-	HasFrontmatter  bool     `yaml:"-"`
-	Theme           string   `yaml:"theme"`
-	Classes         []string `yaml:"class"`
-	Paginate        bool     `yaml:"paginate"`
-	Header          string   `yaml:"header"`
-	Footer          string   `yaml:"footer"`
-	BackgroundColor string   `yaml:"backgroundColor"`
-	Color           string   `yaml:"color"`
+	Marp                 bool     `yaml:"marp"`
+	HasFrontmatter       bool     `yaml:"-"`
+	Theme                string   `yaml:"theme"`
+	Classes              []string `yaml:"class"`
+	Paginate             bool     `yaml:"paginate"`
+	PaginateMode         string   `yaml:"-"` // "", "true", "false", "skip", "hold"
+	Header               string   `yaml:"header"`
+	Footer               string   `yaml:"footer"`
+	BackgroundColor      string   `yaml:"backgroundColor"`
+	Color                string   `yaml:"color"`
+	BackgroundImage      string   `yaml:"backgroundImage"`
+	BackgroundPosition   string   `yaml:"backgroundPosition"`
+	BackgroundRepeat     string   `yaml:"backgroundRepeat"`
+	BackgroundSize       string   `yaml:"backgroundSize"`
+	HeadingDivider       []int    `yaml:"headingDivider"`
+	Transition           string   `yaml:"transition"`
+	TransitionDurationMs int      `yaml:"-"`
+	Size                 string   `yaml:"size"`
+	Math                 string   `yaml:"math"`
+	Title                string   `yaml:"title"`
 }
 
 // Clone returns a deep copy of the directives.
@@ -27,7 +38,25 @@ func (d Directives) Clone() Directives {
 		cloned.Classes = make([]string, len(d.Classes))
 		copy(cloned.Classes, d.Classes)
 	}
+	if d.HeadingDivider != nil {
+		cloned.HeadingDivider = make([]int, len(d.HeadingDivider))
+		copy(cloned.HeadingDivider, d.HeadingDivider)
+	}
 	return cloned
+}
+
+// HasHeadingDivider reports whether heading level (1..6) triggers automatic slide splitting.
+func (d Directives) HasHeadingDivider(level int) bool {
+	return hasHeadingDividerLevel(d.HeadingDivider, level)
+}
+
+func hasHeadingDividerLevel(levels []int, level int) bool {
+	for _, lv := range levels {
+		if lv == level {
+			return true
+		}
+	}
+	return false
 }
 
 // HasClass checks if a class (e.g. "lead", "invert") is present.
@@ -159,6 +188,20 @@ func StripHTMLComments(markdown string) string {
 	return sb.String()
 }
 
+// isKnownDirectiveKey reports whether a lowercased directive key is part of Marp / Marpit.
+func isKnownDirectiveKey(lowerKey string) bool {
+	switch lowerKey {
+	case "marp", "theme", "class", "paginate", "header", "footer",
+		"backgroundcolor", "color", "backgroundimage", "backgroundposition",
+		"backgroundrepeat", "backgroundsize", "headingdivider", "transition",
+		"size", "math", "style", "title", "description", "author", "keywords",
+		"url", "image", "lang":
+		return true
+	default:
+		return false
+	}
+}
+
 // ParseHTMLComments extracts both global and scoped directives as well as speaker notes.
 func ParseHTMLComments(markdown string) (global []RawDirectiveEntry, scoped []RawDirectiveEntry, notes []string) {
 	ranges := findHTMLCommentsOutsideCode(markdown)
@@ -166,6 +209,10 @@ func ParseHTMLComments(markdown string) (global []RawDirectiveEntry, scoped []Ra
 		inner := markdown[r[0]+4 : r[1]-3]
 		comment := strings.TrimSpace(inner)
 		if comment == "" {
+			continue
+		}
+		// <!-- fit --> is Marp's auto-scaling heading keyword, never a speaker note
+		if strings.EqualFold(comment, "fit") {
 			continue
 		}
 
@@ -183,15 +230,14 @@ func ParseHTMLComments(markdown string) (global []RawDirectiveEntry, scoped []Ra
 			if idx > 0 {
 				rawKey := strings.TrimSpace(line[:idx])
 				rawValue := strings.TrimSpace(line[idx+1:])
-				// Remove quotes if present
+				// Remove surrounding quotes if present
 				rawValue = strings.Trim(rawValue, `"'`)
 
 				isScoped := strings.HasPrefix(rawKey, "_")
 				cleanKey := strings.TrimPrefix(rawKey, "_")
 
 				// Check if this is a known Marp directive key
-				switch strings.ToLower(cleanKey) {
-				case "theme", "class", "paginate", "header", "footer", "backgroundcolor", "color":
+				if isKnownDirectiveKey(strings.ToLower(cleanKey)) {
 					hasDirective = true
 					entry := RawDirectiveEntry{
 						Key:      cleanKey,
@@ -215,6 +261,158 @@ func ParseHTMLComments(markdown string) (global []RawDirectiveEntry, scoped []Ra
 	return
 }
 
+// parseHeadingDividerString parses Marp headingDivider string values:
+// "2" -> [1, 2], "[2, 3]" -> [2, 3], "false"/"0"/"none" -> nil.
+func parseHeadingDividerString(raw string) []int {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	lower := strings.ToLower(s)
+	if lower == "false" || lower == "0" || lower == "none" || lower == "null" {
+		return nil
+	}
+	// Bracketed or comma-separated list: [2, 3] or 2,3
+	if strings.HasPrefix(s, "[") || strings.Contains(s, ",") {
+		s = strings.Trim(s, "[]")
+		parts := strings.FieldsFunc(s, func(r rune) bool {
+			return r == ',' || r == ' ' || r == '\t'
+		})
+		var levels []int
+		seen := make(map[int]bool)
+		for _, p := range parts {
+			if lv, err := strconv.Atoi(strings.TrimSpace(p)); err == nil && lv >= 1 && lv <= 6 && !seen[lv] {
+				levels = append(levels, lv)
+				seen[lv] = true
+			}
+		}
+		return levels
+	}
+	// Single integer n -> levels 1..n (Marpit spec)
+	if lv, err := strconv.Atoi(s); err == nil {
+		if lv <= 0 {
+			return nil
+		}
+		if lv > 6 {
+			lv = 6
+		}
+		levels := make([]int, 0, lv)
+		for i := 1; i <= lv; i++ {
+			levels = append(levels, i)
+		}
+		return levels
+	}
+	return nil
+}
+
+func parseHeadingDividerAny(v interface{}) []int {
+	switch val := v.(type) {
+	case bool:
+		return nil
+	case int:
+		return parseHeadingDividerString(strconv.Itoa(val))
+	case int64:
+		return parseHeadingDividerString(strconv.FormatInt(val, 10))
+	case uint64:
+		return parseHeadingDividerString(strconv.FormatUint(val, 10))
+	case float64:
+		return parseHeadingDividerString(strconv.Itoa(int(val)))
+	case string:
+		return parseHeadingDividerString(val)
+	case []interface{}:
+		var levels []int
+		seen := make(map[int]bool)
+		for _, item := range val {
+			var lv int
+			var ok bool
+			switch iv := item.(type) {
+			case int:
+				lv, ok = iv, true
+			case int64:
+				lv, ok = int(iv), true
+			case uint64:
+				lv, ok = int(iv), true
+			case float64:
+				lv, ok = int(iv), true
+			case string:
+				if parsed, err := strconv.Atoi(strings.TrimSpace(iv)); err == nil {
+					lv, ok = parsed, true
+				}
+			}
+			if ok && lv >= 1 && lv <= 6 && !seen[lv] {
+				levels = append(levels, lv)
+				seen[lv] = true
+			}
+		}
+		return levels
+	}
+	return nil
+}
+
+// parseTransitionDirective parses a Marp transition directive such as "fade", "slide 500ms",
+// "slide-vertical 0.4s", "dissolve", "push", or "none".
+func parseTransitionDirective(raw string) (mode string, durationMs int) {
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(raw)))
+	if len(fields) == 0 {
+		return "", 0
+	}
+	switch fields[0] {
+	case "none", "false", "off":
+		mode = "none"
+	case "fade", "fade-out", "dissolve", "glow", "melt":
+		mode = "fade"
+	case "slide", "horizontal", "push", "pull", "cover", "reveal", "wipe", "coverflow", "cube", "flip", "zoom":
+		mode = "slide"
+	case "slide-vertical", "vertical", "fall", "drop", "clockwise", "counterclockwise":
+		mode = "slide-vertical"
+	default:
+		// Fallback to fade for other recognized/custom CSS transition names
+		mode = "fade"
+	}
+	if len(fields) >= 2 {
+		durStr := fields[1]
+		if strings.HasSuffix(durStr, "ms") {
+			if v, err := strconv.ParseFloat(strings.TrimSuffix(durStr, "ms"), 64); err == nil && v > 0 {
+				durationMs = int(v + 0.5)
+			}
+		} else if strings.HasSuffix(durStr, "s") {
+			if v, err := strconv.ParseFloat(strings.TrimSuffix(durStr, "s"), 64); err == nil && v > 0 {
+				durationMs = int(v*1000.0 + 0.5)
+			}
+		} else if v, err := strconv.Atoi(durStr); err == nil && v > 0 {
+			durationMs = v
+		}
+	}
+	return mode, durationMs
+}
+
+func (d *Directives) applyPaginateValue(raw string) {
+	val := strings.ToLower(strings.TrimSpace(raw))
+	switch val {
+	case "skip":
+		d.Paginate = false
+		d.PaginateMode = "skip"
+	case "hold":
+		d.Paginate = true
+		d.PaginateMode = "hold"
+	case "true", "yes", "1":
+		d.Paginate = true
+		d.PaginateMode = "true"
+	case "false", "no", "0":
+		d.Paginate = false
+		d.PaginateMode = "false"
+	default:
+		if b, err := strconv.ParseBool(val); err == nil {
+			d.Paginate = b
+			if b {
+				d.PaginateMode = "true"
+			} else {
+				d.PaginateMode = "false"
+			}
+		}
+	}
+}
+
 // ApplyEntry applies a key-value directive to Directives.
 func (d *Directives) ApplyEntry(key, value string) {
 	switch strings.ToLower(key) {
@@ -226,13 +424,7 @@ func (d *Directives) ApplyEntry(key, value string) {
 		fields := strings.Fields(val)
 		d.Classes = fields
 	case "paginate":
-		val := strings.ToLower(strings.TrimSpace(value))
-		b, err := strconv.ParseBool(val)
-		if err == nil {
-			d.Paginate = b
-		} else {
-			d.Paginate = (val == "true" || val == "yes" || val == "1" || val == "hold")
-		}
+		d.applyPaginateValue(value)
 	case "header":
 		d.Header = strings.TrimSpace(value)
 	case "footer":
@@ -241,6 +433,28 @@ func (d *Directives) ApplyEntry(key, value string) {
 		d.BackgroundColor = strings.TrimSpace(value)
 	case "color":
 		d.Color = strings.TrimSpace(value)
+	case "backgroundimage":
+		d.BackgroundImage = strings.TrimSpace(value)
+	case "backgroundposition":
+		d.BackgroundPosition = strings.TrimSpace(value)
+	case "backgroundrepeat":
+		d.BackgroundRepeat = strings.TrimSpace(value)
+	case "backgroundsize":
+		d.BackgroundSize = strings.TrimSpace(value)
+	case "headingdivider":
+		d.HeadingDivider = parseHeadingDividerString(value)
+	case "transition":
+		mode, dur := parseTransitionDirective(value)
+		d.Transition = mode
+		if dur > 0 {
+			d.TransitionDurationMs = dur
+		}
+	case "size":
+		d.Size = strings.TrimSpace(value)
+	case "math":
+		d.Math = strings.TrimSpace(value)
+	case "title":
+		d.Title = strings.TrimSpace(value)
 	}
 }
 
@@ -303,9 +517,13 @@ func ParseFrontmatter(content string) (Directives, string, error) {
 		case "paginate":
 			switch val := v.(type) {
 			case bool:
-				dir.Paginate = val
+				if val {
+					dir.applyPaginateValue("true")
+				} else {
+					dir.applyPaginateValue("false")
+				}
 			case string:
-				dir.Paginate, _ = strconv.ParseBool(val)
+				dir.applyPaginateValue(val)
 			}
 		case "header":
 			if s, ok := v.(string); ok {
@@ -322,6 +540,49 @@ func ParseFrontmatter(content string) (Directives, string, error) {
 		case "color":
 			if s, ok := v.(string); ok {
 				dir.Color = s
+			}
+		case "backgroundimage":
+			if s, ok := v.(string); ok {
+				dir.BackgroundImage = s
+			}
+		case "backgroundposition":
+			if s, ok := v.(string); ok {
+				dir.BackgroundPosition = s
+			}
+		case "backgroundrepeat":
+			if s, ok := v.(string); ok {
+				dir.BackgroundRepeat = s
+			}
+		case "backgroundsize":
+			if s, ok := v.(string); ok {
+				dir.BackgroundSize = s
+			}
+		case "headingdivider":
+			dir.HeadingDivider = parseHeadingDividerAny(v)
+		case "transition":
+			switch val := v.(type) {
+			case bool:
+				if !val {
+					dir.Transition = "none"
+				}
+			case string:
+				mode, dur := parseTransitionDirective(val)
+				dir.Transition = mode
+				if dur > 0 {
+					dir.TransitionDurationMs = dur
+				}
+			}
+		case "size":
+			if s, ok := v.(string); ok {
+				dir.Size = s
+			}
+		case "math":
+			if s, ok := v.(string); ok {
+				dir.Math = s
+			}
+		case "title":
+			if s, ok := v.(string); ok {
+				dir.Title = s
 			}
 		}
 	}

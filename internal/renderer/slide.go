@@ -127,7 +127,7 @@ func (sr *SlideRenderer) RenderSlideWithStep(slide *parser.Slide, totalPages int
 		slideW = termW
 		slideH = termH - 1 // reserve 1 line for bottom status bar
 	} else {
-		// 16:9 aspect ratio in character cells (characters ~1:2 ratio => ~3.2 cell ratio)
+		// Aspect ratio in character cells (characters ~1:2 ratio => ~3.5 for 16:9, ~2.65 for 4:3)
 		availW := termW - 8
 		availH := termH - 4
 		if availW < 40 {
@@ -137,11 +137,15 @@ func (sr *SlideRenderer) RenderSlideWithStep(slide *parser.Slide, totalPages int
 			availH = 12
 		}
 
+		aspectRatio := 3.5
+		if strings.TrimSpace(slide.Directives.Size) == "4:3" {
+			aspectRatio = 2.65
+		}
 		targetH := availH
-		targetW := int(float64(targetH) * 3.5)
+		targetW := int(float64(targetH) * aspectRatio)
 		if targetW > availW {
 			targetW = availW
-			targetH = int(float64(targetW) / 3.5)
+			targetH = int(float64(targetW) / aspectRatio)
 		}
 		slideW = targetW
 		slideH = targetH
@@ -160,17 +164,26 @@ func (sr *SlideRenderer) RenderSlideWithStep(slide *parser.Slide, totalPages int
 		padX = 3
 	}
 
-	// Check for Split Background Image (e.g. ![bg right:40%])
-	var splitImg *parser.BgImage
-	for i := range slide.BgImages {
-		if slide.BgImages[i].Position == parser.BgPositionRight || slide.BgImages[i].Position == parser.BgPositionLeft {
-			splitImg = &slide.BgImages[i]
-			break
+	// Collect Split Background Images (e.g. ![bg right:40%], multiple ![bg left], ![bg right vertical])
+	// and full-slide background images (![bg]).
+	var splitImgs []parser.BgImage
+	var splitPos parser.BgPosition
+	var fullBgImgs []parser.BgImage
+	for _, bg := range slide.BgImages {
+		if bg.Position == parser.BgPositionRight || bg.Position == parser.BgPositionLeft {
+			if splitPos == "" {
+				splitPos = bg.Position
+			}
+			if bg.Position == splitPos {
+				splitImgs = append(splitImgs, bg)
+			}
+		} else {
+			fullBgImgs = append(fullBgImgs, bg)
 		}
 	}
 
-	if splitImg != nil {
-		pct := splitImg.SplitPct
+	if len(splitImgs) > 0 {
+		pct := splitImgs[0].SplitPct
 		if pct <= 0 || pct >= 100 {
 			pct = 50
 		}
@@ -193,39 +206,26 @@ func (sr *SlideRenderer) RenderSlideWithStep(slide *parser.Slide, totalPages int
 			textW = 16
 		}
 
-		// Render full-height split background image (rows 0 .. slideH-1) just like official Marp
-		imgFilter := image.ImageFilter{
-			Opacity:    splitImg.Opacity,
-			Brightness: splitImg.Brightness,
-			Blur:       splitImg.Blur,
-		}
-		var imgStr string
-		if splitImg.Fit {
-			imgStr, _ = sr.imgRenderer.RenderWithFilter(splitImg.URL, imgW, slideH, pal.Background, imgFilter)
-		} else {
-			imgStr, _ = sr.imgRenderer.RenderCoverWithFilter(splitImg.URL, imgW, slideH, pal.Background, imgFilter)
-		}
-		imgLines := strings.Split(imgStr, "\n")
+		// Render full-height split background image pane (supports 1 or multiple images, horizontal or vertical)
+		imgLines := sr.renderBgImagePane(splitImgs, imgW, slideH, pal.Background)
 
 		// Prepare text pane rows (height slideH)
 		paneRows := make([]string, slideH)
 
 		// Header on row 1 of text pane
 		if slide.Directives.Header != "" {
-			hdr := truncateText(slide.Directives.Header, textW)
-			headerText := fgAnsiHex(pal.Muted) + hdr + "\x1b[0m"
+			headerText := truncateText(RenderInlineMarkdown(slide.Directives.Header, pal, pal.Muted), textW)
 			paneRows[1] = strings.Repeat(" ", panePadX) + headerText
 		}
 
 		// Footer & Paginate on row slideH - 2 of text pane
 		footerLeft := ""
 		if slide.Directives.Footer != "" {
-			ftr := truncateText(slide.Directives.Footer, textW-6)
-			footerLeft = fgAnsiHex(pal.Muted) + ftr + "\x1b[0m"
+			footerLeft = truncateText(RenderInlineMarkdown(slide.Directives.Footer, pal, pal.Muted), max(8, textW-6))
 		}
 		footerRight := ""
-		if slide.Directives.Paginate {
-			pageTxt := fmt.Sprintf("%d", slide.Index)
+		if shouldShowPaginate(slide) {
+			pageTxt := fmt.Sprintf("%d", effectivePageNumber(slide))
 			footerRight = fgAnsiHex(pal.Muted) + "\x1b[1m" + pageTxt + "\x1b[0m"
 		}
 		if footerLeft != "" || footerRight != "" {
@@ -262,30 +262,35 @@ func (sr *SlideRenderer) RenderSlideWithStep(slide *parser.Slide, totalPages int
 			iPad := max(0, imgW-iLen)
 			paddedImg := iLine + strings.Repeat(" ", iPad)
 
-			if splitImg.Position == parser.BgPositionRight {
+			if splitPos == parser.BgPositionRight {
 				slideRows[r] = paddedText + paddedImg
 			} else {
 				slideRows[r] = paddedImg + paddedText
 			}
 		}
+	} else if len(fullBgImgs) > 0 && strings.TrimSpace(slide.CleanContent) == "" {
+		// Full-slide background image gallery (image-only slide with ![bg](...))
+		imgLines := sr.renderBgImagePane(fullBgImgs, slideW, slideH, pal.Background)
+		for r := 0; r < slideH && r < len(imgLines); r++ {
+			slideRows[r] = imgLines[r]
+		}
 	} else {
 		// Standard full-width slide layout
 		// Header at row 1 (shown on all slides including lead, matching official Marp)
 		if slide.Directives.Header != "" {
-			hdr := truncateText(slide.Directives.Header, slideW-(padX*2))
-			headerText := fgAnsiHex(pal.Muted) + hdr + "\x1b[0m"
+			headerText := truncateText(RenderInlineMarkdown(slide.Directives.Header, pal, pal.Muted), slideW-(padX*2))
 			slideRows[1] = strings.Repeat(" ", padX) + headerText
 		}
 
 		// Footer & Paginate at row slideH - 2 (shown on all slides including lead, matching official Marp)
 		footerLeft := ""
 		if slide.Directives.Footer != "" {
-			footerLeft = fgAnsiHex(pal.Muted) + slide.Directives.Footer + "\x1b[0m"
+			footerLeft = truncateText(RenderInlineMarkdown(slide.Directives.Footer, pal, pal.Muted), max(8, slideW-(padX*2)-6))
 		}
 
 		footerRight := ""
-		if slide.Directives.Paginate {
-			pageTxt := fmt.Sprintf("%d", slide.Index)
+		if shouldShowPaginate(slide) {
+			pageTxt := fmt.Sprintf("%d", effectivePageNumber(slide))
 			footerRight = fgAnsiHex(pal.Muted) + "\x1b[1m" + pageTxt + "\x1b[0m"
 		}
 
@@ -773,11 +778,147 @@ func applySGRParams(params string, curFg, curBg, curStyle *string) {
 	}
 }
 
+func bgImageFilter(bg parser.BgImage) image.ImageFilter {
+	return image.ImageFilter{
+		Opacity:    bg.Opacity,
+		Brightness: bg.Brightness,
+		Blur:       bg.Blur,
+		Contrast:   bg.Contrast,
+		Grayscale:  bg.Grayscale,
+		Sepia:      bg.Sepia,
+		Invert:     bg.Invert,
+		Saturate:   bg.Saturate,
+		HueRotate:  bg.HueRotate,
+	}
+}
+
+func shouldShowPaginate(slide *parser.Slide) bool {
+	if slide == nil {
+		return false
+	}
+	if slide.PageTotal > 0 {
+		return slide.ShowPaginate
+	}
+	return slide.Directives.Paginate
+}
+
+func effectivePageNumber(slide *parser.Slide) int {
+	if slide == nil {
+		return 1
+	}
+	if slide.PageTotal > 0 && slide.PageNumber > 0 {
+		return slide.PageNumber
+	}
+	return slide.Index
+}
+
+// renderBgImagePane renders one or more Marp background images into paneW x paneH rows.
+// Multiple images are arranged horizontally by default, or vertically when any image has Vertical set.
+func (sr *SlideRenderer) renderBgImagePane(imgs []parser.BgImage, paneW, paneH int, bgHex string) []string {
+	rows := make([]string, paneH)
+	if sr.imgRenderer == nil || len(imgs) == 0 || paneW <= 0 || paneH <= 0 {
+		return rows
+	}
+
+	renderOne := func(bg parser.BgImage, w, h int) []string {
+		if w <= 0 || h <= 0 {
+			return make([]string, max(0, h))
+		}
+		flt := bgImageFilter(bg)
+		var out string
+		if bg.Fit {
+			out, _ = sr.imgRenderer.RenderWithFilter(bg.URL, w, h, bgHex, flt)
+		} else {
+			out, _ = sr.imgRenderer.RenderCoverWithFilter(bg.URL, w, h, bgHex, flt)
+		}
+		lines := strings.Split(out, "\n")
+		res := make([]string, h)
+		for i := 0; i < h && i < len(lines); i++ {
+			res[i] = lines[i]
+		}
+		return res
+	}
+
+	if len(imgs) == 1 {
+		return renderOne(imgs[0], paneW, paneH)
+	}
+
+	vertical := false
+	for _, bg := range imgs {
+		if bg.Vertical {
+			vertical = true
+			break
+		}
+	}
+
+	if vertical {
+		rowCursor := 0
+		for idx, bg := range imgs {
+			rem := paneH - rowCursor
+			if rem <= 0 {
+				break
+			}
+			slotH := paneH / len(imgs)
+			if idx == len(imgs)-1 {
+				slotH = rem
+			}
+			if slotH <= 0 {
+				continue
+			}
+			subLines := renderOne(bg, paneW, slotH)
+			for i := 0; i < slotH && rowCursor+i < paneH; i++ {
+				rows[rowCursor+i] = subLines[i]
+			}
+			rowCursor += slotH
+		}
+		return rows
+	}
+
+	// Horizontal tiling across paneW
+	colParts := make([][]string, len(imgs))
+	colWidths := make([]int, len(imgs))
+	usedW := 0
+	for idx, bg := range imgs {
+		rem := paneW - usedW
+		if rem <= 0 {
+			break
+		}
+		slotW := paneW / len(imgs)
+		if idx == len(imgs)-1 {
+			slotW = rem
+		}
+		colWidths[idx] = slotW
+		colParts[idx] = renderOne(bg, slotW, paneH)
+		usedW += slotW
+	}
+
+	for r := 0; r < paneH; r++ {
+		var sb strings.Builder
+		for idx := range imgs {
+			slotW := colWidths[idx]
+			if slotW <= 0 {
+				continue
+			}
+			line := ""
+			if r < len(colParts[idx]) {
+				line = colParts[idx][r]
+			}
+			sb.WriteString(line)
+			if pad := slotW - lipgloss.Width(line); pad > 0 {
+				sb.WriteString(strings.Repeat(" ", pad))
+			}
+		}
+		rows[r] = sb.String()
+	}
+	return rows
+}
+
 func renderSlideBodyLines(pal theme.Palette, imgR *image.ImageRenderer, slide *parser.Slide, textW, contentH int, isLead bool, fragmentStep int, matchHeadingImageBox bool) []string {
 	mdRenderer := NewMarkdownRenderer(pal, imgR, textW, isLead)
 	mdRenderer.SetHeight(contentH)
 	mdRenderer.SetFragmentStep(fragmentStep)
 	mdRenderer.SetMatchHeadingImageBox(matchHeadingImageBox)
+	mdRenderer.SetFitHeadings(slide.FitHeadings)
 	bodyText := mdRenderer.RenderNode(slide.AST, slide.Source)
 	lines := strings.Split(bodyText, "\n")
 	if len(lines) <= contentH {

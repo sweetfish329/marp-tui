@@ -117,3 +117,40 @@ func TestModelSlideTransitionLifecycle(t *testing.T) {
 		t.Fatalf("expected Enter in settings modal to save config.yaml: %v", err)
 	}
 }
+
+func TestPerSlideTransitionDirectiveOverride(t *testing.T) {
+	dir := t.TempDir()
+	mdPath := filepath.Join(dir, "deck.md")
+	content := "---\nmarp: true\n---\n# Slide 1\n\n---\n<!-- _transition: fade 600ms -->\n# Slide 2\n\n---\n<!-- _transition: none -->\n# Slide 3\n"
+	if err := os.WriteFile(mdPath, []byte(content), 0644); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+
+	appCfg := config.DefaultConfig()
+	appCfg.Transition = config.TransitionNone // global is none, slide 2 overrides to fade
+
+	m, err := NewModel(Config{
+		FilePath:   mdPath,
+		AppConfig:  appCfg,
+		ConfigPath: filepath.Join(dir, "config.yaml"),
+	})
+	if err != nil {
+		t.Fatalf("NewModel failed: %v", err)
+	}
+	defer m.closeWatcher()
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+
+	// Moving to slide 2 should trigger fade transition from directive despite global=none
+	m.Update(tea.KeyPressMsg{Code: tea.KeyRight})
+	if !m.transition.active || m.transition.mode != config.TransitionFade {
+		t.Fatalf("expected directive-driven fade transition on slide 2, got active=%v mode=%q", m.transition.active, m.transition.mode)
+	}
+
+	// Moving to slide 3 (_transition: none) should NOT animate even if global were fade
+	m.appConfig.Transition = config.TransitionFade
+	m.transition.cancel()
+	m.Update(tea.KeyPressMsg{Code: tea.KeyRight})
+	if m.transition.active {
+		t.Fatalf("expected _transition: none on slide 3 to suppress transition")
+	}
+}

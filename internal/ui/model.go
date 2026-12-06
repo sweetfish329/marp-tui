@@ -1042,9 +1042,24 @@ func (m *Model) currentVisibleSlideFrame() string {
 	return m.renderCurrentSlideCellOnly()
 }
 
-func (m *Model) startTransitionCmd(prevFrame string, dir int) tea.Cmd {
+func (m *Model) effectiveTransitionForSlide(targetIdx int) (string, int) {
 	norm := m.appConfig.Normalized()
 	mode := norm.Transition
+	durationMs := norm.TransitionDurationMs
+	if targetIdx >= 0 && targetIdx < len(m.slides) {
+		dir := m.slides[targetIdx].Directives
+		if dir.Transition != "" {
+			mode = dir.Transition
+		}
+		if dir.TransitionDurationMs > 0 {
+			durationMs = max(config.MinTransitionDurationMs, min(config.MaxTransitionDurationMs, dir.TransitionDurationMs))
+		}
+	}
+	return mode, durationMs
+}
+
+func (m *Model) startTransitionCmd(prevFrame string, dir int) tea.Cmd {
+	mode, durationMs := m.effectiveTransitionForSlide(m.currentIndex)
 	if mode == config.TransitionNone || prevFrame == "" || m.width <= 0 || m.height <= 1 {
 		m.transition.cancel()
 		return m.refreshSlideCmd()
@@ -1053,7 +1068,7 @@ func (m *Model) startTransitionCmd(prevFrame string, dir int) tea.Cmd {
 	// Pre-render the target slide overlays and cell-only frame BEFORE starting the transition.
 	_, finalOverlays := m.renderCurrentSlideCellFrame()
 	toFrame := m.renderCurrentSlideCellOnly()
-	steps, interval := computeTransitionTiming(norm.TransitionDurationMs)
+	steps, interval := computeTransitionTiming(durationMs)
 
 	m.transition.gen++
 	m.transition.active = true
@@ -1079,10 +1094,12 @@ func (m *Model) startTransitionCmd(prevFrame string, dir int) tea.Cmd {
 func (m *Model) stepNextSlide() tea.Cmd {
 	prevIdx := m.currentIndex
 	var prevFrame string
-	if m.appConfig.Normalized().Transition != config.TransitionNone && len(m.slides) > 0 {
+	if len(m.slides) > 0 {
 		cur := m.slides[m.currentIndex]
 		if (cur.FragmentCount == 0 || m.fragmentStep >= cur.FragmentCount) && m.currentIndex < len(m.slides)-1 {
-			prevFrame = m.currentVisibleSlideFrame()
+			if mode, _ := m.effectiveTransitionForSlide(m.currentIndex + 1); mode != config.TransitionNone {
+				prevFrame = m.currentVisibleSlideFrame()
+			}
 		}
 	}
 	if !m.nextSlide() {
@@ -1098,8 +1115,8 @@ func (m *Model) stepNextSlide() tea.Cmd {
 func (m *Model) stepPrevSlide() tea.Cmd {
 	prevIdx := m.currentIndex
 	var prevFrame string
-	if m.appConfig.Normalized().Transition != config.TransitionNone && len(m.slides) > 0 {
-		if m.fragmentStep == 0 && m.currentIndex > 0 {
+	if len(m.slides) > 0 && m.fragmentStep == 0 && m.currentIndex > 0 {
+		if mode, _ := m.effectiveTransitionForSlide(m.currentIndex - 1); mode != config.TransitionNone {
 			prevFrame = m.currentVisibleSlideFrame()
 		}
 	}
@@ -1123,8 +1140,10 @@ func (m *Model) jumpToSlide(targetIdx int) tea.Cmd {
 	}
 	prevIdx := m.currentIndex
 	prevFrame := ""
-	if targetIdx != prevIdx && m.appConfig.Normalized().Transition != config.TransitionNone {
-		prevFrame = m.currentVisibleSlideFrame()
+	if targetIdx != prevIdx {
+		if mode, _ := m.effectiveTransitionForSlide(targetIdx); mode != config.TransitionNone {
+			prevFrame = m.currentVisibleSlideFrame()
+		}
 	}
 	m.currentIndex = targetIdx
 	m.fragmentStep = 0

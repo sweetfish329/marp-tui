@@ -164,3 +164,49 @@ func TestKittyAndSixelProtocols(t *testing.T) {
 		t.Errorf("expected Sixel P2=1 header, got %q", sixelOut[:min(20, len(sixelOut))])
 	}
 }
+
+func TestApplyExtendedImageFilters(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	for y := 0; y < 4; y++ {
+		for x := 0; x < 4; x++ {
+			src.SetRGBA(x, y, color.RGBA{R: 200, G: 80, B: 40, A: 255})
+		}
+	}
+
+	// Grayscale produces equal R, G, B channels
+	grayImg := ApplyFilter(src, ImageFilter{Grayscale: 1.0}, "#000000").(*image.RGBA)
+	gc := grayImg.RGBAAt(0, 0)
+	if gc.R != gc.G || gc.G != gc.B {
+		t.Errorf("expected grayscale R=G=B, got %+v", gc)
+	}
+
+	// Invert flips color channels
+	invImg := ApplyFilter(src, ImageFilter{Invert: 1.0}, "#000000").(*image.RGBA)
+	ic := invImg.RGBAAt(0, 0)
+	if ic.R != 55 || ic.G != 175 || ic.B != 215 {
+		t.Errorf("expected inverted (55,175,215), got %+v", ic)
+	}
+
+	// Sepia, Contrast, Saturate, HueRotate all register HasFilter and unique CacheKeys
+	filters := []ImageFilter{
+		{Sepia: 0.8},
+		{Contrast: 1.5},
+		{Saturate: 2.0},
+		{HueRotate: 120},
+	}
+	seen := make(map[string]bool)
+	for _, f := range filters {
+		if !f.HasFilter() {
+			t.Errorf("expected HasFilter=true for %+v", f)
+		}
+		k := f.CacheKey()
+		if k == "" || seen[k] {
+			t.Errorf("expected unique non-empty CacheKey, got %q", k)
+		}
+		seen[k] = true
+		out := ApplyFilter(src, f, "#000000")
+		if out == nil {
+			t.Errorf("expected non-nil filtered image for %+v", f)
+		}
+	}
+}
