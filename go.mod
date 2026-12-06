@@ -1,6 +1,6 @@
 module github.com/sweetfish329/marp-tui
 
-go 1.27.0
+go 1.27.4
 
 require (
 	charm.land/bubbletea/v2 v2.2.0
