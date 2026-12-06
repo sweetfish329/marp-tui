@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"charm.land/lipgloss/v2"
 	"github.com/sweetfish329/marp-tui/internal/image"
 	"github.com/sweetfish329/marp-tui/internal/parser"
 )
@@ -233,7 +234,7 @@ theme: default
 		lines := strings.Split(out, "\n")
 		expectedWidth := dims[0]
 		for i, l := range lines {
-			if w := visualWidth(l); w != expectedWidth {
+			if w := lipgloss.Width(l); w != expectedWidth {
 				t.Errorf("[%dx%d] row %d visual width mismatch: got %d, want %d", dims[0], dims[1], i, w, expectedWidth)
 			}
 		}

@@ -250,7 +250,7 @@ func (sr *SlideRenderer) RenderSlideWithStep(slide *parser.Slide, totalPages int
 		// Combine text pane and image pane across all slideH rows
 		for r := 0; r < slideH; r++ {
 			tLine := paneRows[r]
-			tLen := visualWidth(tLine)
+			tLen := lipgloss.Width(tLine)
 			tPad := max(0, paneW-tLen)
 			paddedText := tLine + strings.Repeat(" ", tPad)
 
@@ -258,7 +258,7 @@ func (sr *SlideRenderer) RenderSlideWithStep(slide *parser.Slide, totalPages int
 			if r < len(imgLines) {
 				iLine = imgLines[r]
 			}
-			iLen := visualWidth(iLine)
+			iLen := lipgloss.Width(iLine)
 			iPad := max(0, imgW-iLen)
 			paddedImg := iLine + strings.Repeat(" ", iPad)
 
@@ -499,7 +499,7 @@ func extractRowGraphics(rawRow string, baseCol, absRow int) (string, []GraphicOv
 		clean.WriteString(seg)
 		gr := uniseg.NewGraphemes(seg)
 		for gr.Next() {
-			col += visualWidth(gr.Str())
+			col += lipgloss.Width(gr.Str())
 		}
 	}
 
@@ -681,7 +681,7 @@ func compositeSlideRow(rawRow string, y, slideH, slideW int, bgMain, bgSurface c
 		gr := uniseg.NewGraphemes(segment)
 		for gr.Next() {
 			cluster := gr.Str()
-			cw := visualWidth(cluster)
+			cw := lipgloss.Width(cluster)
 			targetBg := curBg
 			if targetBg == "" {
 				targetBg = slideBgAt(col)
@@ -700,7 +700,7 @@ func compositeSlideRow(rawRow string, y, slideH, slideW int, bgMain, bgSurface c
 	// If the row contains inline graphics protocols (Sixel, Kitty, iTerm2),
 	// do not append blank space padding that could overwrite/erase the graphical raster.
 	if !hasInlineGraphics(rawRow) {
-		actualW := visualWidth(rawRow)
+		actualW := lipgloss.Width(rawRow)
 		rem := slideW - actualW
 		for p := 0; p < rem; p++ {
 			targetBg := slideBgAt(col)

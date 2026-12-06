@@ -266,7 +266,7 @@ func (r *MarkdownRenderer) renderHeading(h *ast.Heading) string {
 
 	if centered {
 		rendered := style.Width(r.width).Align(lipgloss.Center).Render(text)
-		return r.decorateHeading(h.Level, padHeadingBox(rendered), visualWidth(text)+2, true, accentColor, ruleColor)
+		return r.decorateHeading(h.Level, padHeadingBox(rendered), lipgloss.Width(text)+2, true, accentColor, ruleColor)
 	}
 
 	var prefixGlyph string
@@ -963,9 +963,4 @@ func sanitizeTerminalText(s string) string {
 	s = strings.ReplaceAll(s, "\uFE0F", "")
 	s = strings.ReplaceAll(s, "\uFE0E", "")
 	return s
-}
-
-// visualWidth returns the rendered cell width of s in modern terminals.
-func visualWidth(s string) int {
-	return lipgloss.Width(s)
 }
