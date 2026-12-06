@@ -7,18 +7,18 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/sweetfish329/marp-tui/internal/parser"
 	"github.com/sweetfish329/marp-tui/internal/theme"
-	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/v2/ast"
 )
 
 // ExtractSlideTitle extracts the first heading or first line of a slide.
 func ExtractSlideTitle(slide *parser.Slide) string {
 	if slide.AST != nil {
-		for child := slide.AST.FirstChild(); child != nil; child = child.NextSibling() {
+		for child := range slide.AST.Children() {
 			if h, ok := child.(*ast.Heading); ok {
 				var sb strings.Builder
-				for c := h.FirstChild(); c != nil; c = c.NextSibling() {
+				for c := range h.Children() {
 					if t, ok := c.(*ast.Text); ok {
-						sb.Write(t.Segment.Value(slide.Source))
+						sb.WriteString(t.Value.Value(slide.Source))
 					}
 				}
 				title := strings.TrimSpace(sb.String())

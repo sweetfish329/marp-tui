@@ -1,7 +1,6 @@
 package renderer
 
 import (
-	"bytes"
 	"fmt"
 	"math"
 	"strconv"
@@ -9,13 +8,14 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"charm.land/lipgloss/v2/table"
-	"github.com/alecthomas/chroma/v2"
-	"github.com/alecthomas/chroma/v2/quick"
-	"github.com/alecthomas/chroma/v2/styles"
+	"github.com/alecthomas/chroma/v3"
+	"github.com/alecthomas/chroma/v3/lexers"
+	"github.com/alecthomas/chroma/v3/styles"
 	"github.com/sweetfish329/marp-tui/internal/image"
 	"github.com/sweetfish329/marp-tui/internal/theme"
-	"github.com/yuin/goldmark/ast"
-	extast "github.com/yuin/goldmark/extension/ast"
+	"github.com/yuin/goldmark/v2/ast"
+	"github.com/yuin/goldmark/v2/extension"
+	extast "github.com/yuin/goldmark/v2/extension/ast"
 )
 
 func init() {
@@ -144,7 +144,7 @@ func (r *MarkdownRenderer) RenderNode(node ast.Node, source []byte) string {
 	r.fragmentSeen = 0
 	var blocks []string
 
-	for child := node.FirstChild(); child != nil; child = child.NextSibling() {
+	for child := range node.Children() {
 		rendered := r.renderBlock(child)
 		if strings.TrimSpace(rendered) != "" {
 			blocks = append(blocks, strings.TrimRight(rendered, "\n"))
@@ -160,8 +160,6 @@ func (r *MarkdownRenderer) renderBlock(node ast.Node) string {
 		return r.renderHeading(n)
 	case *ast.Paragraph:
 		return r.renderParagraph(n)
-	case *ast.FencedCodeBlock:
-		return r.renderFencedCodeBlock(n)
 	case *ast.CodeBlock:
 		return r.renderCodeBlock(n)
 	case *ast.Blockquote:
@@ -179,32 +177,22 @@ func (r *MarkdownRenderer) renderBlock(node ast.Node) string {
 
 func (r *MarkdownRenderer) extractHeadingSpans(node ast.Node, bold bool) []HeadingSpan {
 	var spans []HeadingSpan
-	for child := node.FirstChild(); child != nil; child = child.NextSibling() {
+	for child := range node.Children() {
 		switch n := child.(type) {
 		case *ast.Text:
-			txt := sanitizeTerminalText(string(n.Segment.Value(r.source)))
+			txt := sanitizeTerminalText(n.Value.Value(r.source))
 			if n.SoftLineBreak() || n.HardLineBreak() {
 				txt += " "
 			}
 			if txt != "" {
 				spans = append(spans, HeadingSpan{Text: txt, Bold: bold})
 			}
-		case *ast.String:
-			if txt := sanitizeTerminalText(string(n.Value)); txt != "" {
-				spans = append(spans, HeadingSpan{Text: txt, Bold: bold})
-			}
+		case *ast.Strong:
+			spans = append(spans, r.extractHeadingSpans(n, true)...)
 		case *ast.Emphasis:
-			spans = append(spans, r.extractHeadingSpans(n, bold || n.Level == 2)...)
+			spans = append(spans, r.extractHeadingSpans(n, bold)...)
 		case *ast.CodeSpan:
-			var buf bytes.Buffer
-			for c := n.FirstChild(); c != nil; c = c.NextSibling() {
-				if t, ok := c.(*ast.Text); ok {
-					buf.Write(t.Segment.Value(r.source))
-				} else if s, ok := c.(*ast.String); ok {
-					buf.Write(s.Value)
-				}
-			}
-			if txt := sanitizeTerminalText(buf.String()); txt != "" {
+			if txt := sanitizeTerminalText(n.Value.Value(r.source)); txt != "" {
 				spans = append(spans, HeadingSpan{Text: txt, Bold: true})
 			}
 		default:
@@ -331,7 +319,7 @@ func (r *MarkdownRenderer) renderParagraph(p *ast.Paragraph) string {
 	// Image escape sequences (Kitty/Sixel/iTerm2) and multi-row HalfBlock art must not be
 	// passed through lipgloss Width() wrapping, which can corrupt escape streams or layout.
 	hasImage := false
-	for child := p.FirstChild(); child != nil; child = child.NextSibling() {
+	for child := range p.Children() {
 		if _, ok := child.(*ast.Image); ok {
 			hasImage = true
 			break
@@ -360,7 +348,7 @@ func (r *MarkdownRenderer) renderParagraph(p *ast.Paragraph) string {
 		}
 	}
 
-	for child := p.FirstChild(); child != nil; child = child.NextSibling() {
+	for child := range p.Children() {
 		if imgNode, ok := child.(*ast.Image); ok {
 			flushText()
 			blocks = append(blocks, r.renderImageBlock(imgNode, true))
@@ -455,7 +443,7 @@ func parseMarpImageSize(alt string, slideW, slideH int) (int, int) {
 }
 
 func (r *MarkdownRenderer) renderImageBlock(n *ast.Image, centerStandalone bool) string {
-	url := string(n.Destination)
+	url := n.Destination.Value(r.source)
 	alt := strings.TrimSpace(r.renderInlines(n))
 
 	if r.imgRenderer != nil {
@@ -490,41 +478,16 @@ func (r *MarkdownRenderer) renderImageBlock(n *ast.Image, centerStandalone bool)
 	return fmt.Sprintf("[image: %s]", alt)
 }
 
-func (r *MarkdownRenderer) extractBlockLines(n ast.Node) string {
-	var codeBuf bytes.Buffer
-	l := n.Lines().Len()
-	for i := 0; i < l; i++ {
-		line := n.Lines().At(i)
-		codeBuf.Write(line.Value(r.source))
-	}
-	return strings.ReplaceAll(codeBuf.String(), "\t", "    ")
-}
-
-func (r *MarkdownRenderer) renderFencedCodeBlock(n *ast.FencedCodeBlock) string {
-	lang := strings.TrimSpace(string(n.Language(r.source)))
-	return r.formatCodeBlock(r.extractBlockLines(n), lang)
-}
-
 func (r *MarkdownRenderer) renderCodeBlock(n *ast.CodeBlock) string {
-	return r.formatCodeBlock(r.extractBlockLines(n), "")
+	lang, _ := n.Language(r.source)
+	code := strings.ReplaceAll(n.Value.Str(r.source), "\t", "    ")
+	return r.formatCodeBlock(code, strings.TrimSpace(lang))
 }
 
-// formatCodeBlock renders a flat, full-width Marp-authentic code block with solid background fill.
+// formatCodeBlock renders a flat, full-width Marp-authentic code block with solid background fill
+// using chroma/v3's SplitTokensIntoLines iterator directly (no post-hoc ANSI reset patching).
 func (r *MarkdownRenderer) formatCodeBlock(code, lang string) string {
 	code = strings.TrimRight(code, "\r\n")
-
-	var highlighted bytes.Buffer
-	chromaTheme := r.palette.ChromaTheme
-	if chromaTheme == "" {
-		chromaTheme = "monokai"
-	}
-	if lang != "" {
-		_ = quick.Highlight(&highlighted, code, lang, "terminal16m", chromaTheme)
-	}
-	highlightedCode := strings.TrimRight(highlighted.String(), "\r\n")
-	if highlightedCode == "" {
-		highlightedCode = code
-	}
 
 	blockW := r.width
 	if blockW < 20 {
@@ -542,36 +505,102 @@ func (r *MarkdownRenderer) formatCodeBlock(code, lang string) string {
 
 	bgSeq := bgAnsiHex(codeBgHex)
 	fgSeq := fgAnsiHex(codeFgHex)
-	reinject := "\x1b[0m" + bgSeq + fgSeq
 
-	rawLines := strings.Split(highlightedCode, "\n")
+	styledLines := r.highlightCodeLines(code, lang, bgSeq, fgSeq)
+
 	var outLines []string
-
 	// Top padding line (solid code block background)
 	outLines = append(outLines, bgSeq+fgSeq+strings.Repeat(" ", blockW)+"\x1b[0m")
 
-	for _, rawLine := range rawLines {
-		rawLine = strings.TrimRight(rawLine, "\r")
-		visW := lipgloss.Width(rawLine)
-		padRight := blockW - 4 - visW
-		if padRight < 0 {
-			padRight = 0
-		}
-
-		// Ensure any Chroma resets inside the line immediately restore code block bg & fg
-		fixed := strings.ReplaceAll(rawLine, "\x1b[0m", reinject)
-		fixed = strings.ReplaceAll(fixed, "\x1b[m", reinject)
-		fixed = strings.ReplaceAll(fixed, "\x1b[49m", bgSeq)
-		fixed = strings.ReplaceAll(fixed, "\x1b[39m", fgSeq)
-
-		lineStr := bgSeq + fgSeq + "  " + fixed + bgSeq + fgSeq + strings.Repeat(" ", padRight+2) + "\x1b[0m"
-		outLines = append(outLines, lineStr)
+	for _, line := range styledLines {
+		visW := lipgloss.Width(line)
+		padRight := max(0, blockW-4-visW)
+		outLines = append(outLines, bgSeq+fgSeq+"  "+line+bgSeq+fgSeq+strings.Repeat(" ", padRight+2)+"\x1b[0m")
 	}
 
 	// Bottom padding line (solid code block background)
 	outLines = append(outLines, bgSeq+fgSeq+strings.Repeat(" ", blockW)+"\x1b[0m")
 
 	return strings.Join(outLines, "\n")
+}
+
+func (r *MarkdownRenderer) highlightCodeLines(code, lang, bgSeq, fgSeq string) (lines []string) {
+	fallback := func() []string {
+		raw := strings.Split(code, "\n")
+		for i, l := range raw {
+			raw[i] = strings.TrimRight(l, "\r")
+		}
+		return raw
+	}
+
+	if lang == "" {
+		return fallback()
+	}
+
+	lexer := lexers.Get(lang)
+	if lexer == nil {
+		return fallback()
+	}
+	lexer = chroma.Coalesce(lexer)
+
+	chromaTheme := r.palette.ChromaTheme
+	if chromaTheme == "" {
+		chromaTheme = "monokai"
+	}
+	style := styles.Get(chromaTheme)
+	if style == nil {
+		style = styles.Fallback
+	}
+
+	tokens, err := lexer.Tokenise(code)
+	if err != nil {
+		return fallback()
+	}
+
+	defer func() {
+		if rec := recover(); rec != nil {
+			lines = fallback()
+		}
+	}()
+
+	for tokenLine := range chroma.SplitTokensIntoLines(tokens) {
+		var sb strings.Builder
+		for _, tok := range tokenLine {
+			val := strings.TrimRight(tok.Value, "\r\n")
+			if val == "" {
+				continue
+			}
+			entry := style.Get(tok.Type)
+			hasCustom := false
+			if entry.Colour.IsSet() {
+				sb.WriteString(fmt.Sprintf("\x1b[38;2;%d;%d;%dm", entry.Colour.Red(), entry.Colour.Green(), entry.Colour.Blue()))
+				hasCustom = true
+			}
+			if entry.Bold == chroma.Yes {
+				sb.WriteString("\x1b[1m")
+				hasCustom = true
+			}
+			if entry.Italic == chroma.Yes {
+				sb.WriteString("\x1b[3m")
+				hasCustom = true
+			}
+			if entry.Underline == chroma.Yes {
+				sb.WriteString("\x1b[4m")
+				hasCustom = true
+			}
+			sb.WriteString(val)
+			if hasCustom {
+				sb.WriteString("\x1b[0m")
+				sb.WriteString(bgSeq)
+				sb.WriteString(fgSeq)
+			}
+		}
+		lines = append(lines, sb.String())
+	}
+	if len(lines) == 0 {
+		return fallback()
+	}
+	return lines
 }
 
 func (r *MarkdownRenderer) renderBlockquote(b *ast.Blockquote) string {
@@ -584,7 +613,7 @@ func (r *MarkdownRenderer) renderBlockquote(b *ast.Blockquote) string {
 	r.isUncover = false
 
 	var blocks []string
-	for child := b.FirstChild(); child != nil; child = child.NextSibling() {
+	for child := range b.Children() {
 		rendered := r.renderBlock(child)
 		if strings.TrimSpace(rendered) != "" {
 			blocks = append(blocks, strings.TrimRight(rendered, "\n"))
@@ -656,7 +685,7 @@ func (r *MarkdownRenderer) renderList(l *ast.List) string {
 		idx = 1
 	}
 
-	for child := l.FirstChild(); child != nil; child = child.NextSibling() {
+	for child := range l.Children() {
 		li, ok := child.(*ast.ListItem)
 		if !ok {
 			continue
@@ -684,6 +713,13 @@ func (r *MarkdownRenderer) renderList(l *ast.List) string {
 		prefixW := lipgloss.Width(indent) + lipgloss.Width(bullet)
 
 		itemContent := r.renderListItem(li, max(16, r.width-prefixW))
+		if status, ok := extension.TaskStatusOf(li); ok {
+			if status != extension.TaskStatusActive {
+				itemContent = fgAnsiHex(r.baseFgHex()) + "[x] " + r.restoreAnsi() + itemContent
+			} else {
+				itemContent = fgAnsiHex(r.palette.Muted) + "[ ] " + r.restoreAnsi() + itemContent
+			}
+		}
 		itemLines := strings.Split(itemContent, "\n")
 
 		var itemSb strings.Builder
@@ -715,9 +751,9 @@ func (r *MarkdownRenderer) renderListItem(li *ast.ListItem, availW int) string {
 		Foreground(lipgloss.Color(r.palette.Foreground)).
 		Width(availW)
 
-	for child := li.FirstChild(); child != nil; child = child.NextSibling() {
+	for child := range li.Children() {
 		switch c := child.(type) {
-		case *ast.Paragraph, *ast.TextBlock:
+		case *ast.Paragraph:
 			inlines := r.renderInlines(c)
 			parts = append(parts, wrapStyle.Render(inlines))
 		case *ast.List:
@@ -750,11 +786,11 @@ func (r *MarkdownRenderer) renderTable(t *extast.Table) string {
 		return strings.ReplaceAll(fixed, "\x1b[m", reinject)
 	}
 
-	for child := t.FirstChild(); child != nil; child = child.NextSibling() {
+	for child := range t.Children() {
 		if th, ok := child.(*extast.TableHeader); ok {
 			r.activeBgHex = r.palette.TableHeaderBg
 			r.activeFgHex = r.palette.TableHeaderFg
-			for cell := th.FirstChild(); cell != nil; cell = cell.NextSibling() {
+			for cell := range th.Children() {
 				if tc, ok := cell.(*extast.TableCell); ok {
 					alignments = append(alignments, tc.Alignment)
 				} else {
@@ -766,7 +802,7 @@ func (r *MarkdownRenderer) renderTable(t *extast.Table) string {
 			r.activeFgHex = ""
 		} else if tr, ok := child.(*extast.TableRow); ok {
 			var rowNodes []ast.Node
-			for cell := tr.FirstChild(); cell != nil; cell = cell.NextSibling() {
+			for cell := range tr.Children() {
 				rowNodes = append(rowNodes, cell)
 			}
 			rawRows = append(rawRows, rowNodes)
@@ -853,7 +889,7 @@ func (r *MarkdownRenderer) renderTable(t *extast.Table) string {
 
 func (r *MarkdownRenderer) renderInlines(node ast.Node) string {
 	var sb strings.Builder
-	for child := node.FirstChild(); child != nil; child = child.NextSibling() {
+	for child := range node.Children() {
 		sb.WriteString(r.renderInline(child))
 	}
 	return sb.String()
@@ -862,38 +898,28 @@ func (r *MarkdownRenderer) renderInlines(node ast.Node) string {
 func (r *MarkdownRenderer) renderInline(node ast.Node) string {
 	switch n := node.(type) {
 	case *ast.Text:
-		segment := n.Segment
-		txt := sanitizeTerminalText(string(segment.Value(r.source)))
+		txt := sanitizeTerminalText(n.Value.Value(r.source))
 		if n.HardLineBreak() || n.SoftLineBreak() {
 			txt += "\n"
 		}
 		return txt
 
-	case *ast.String:
-		return sanitizeTerminalText(string(n.Value))
+	case *ast.Strong:
+		content := r.renderInlines(n)
+		// Bold: in Marp, bold inside headings uses highlight color, while body bold uses foreground color
+		boldColor := r.baseFgHex()
+		if r.inHeading {
+			boldColor = r.palette.Primary
+		}
+		return fgAnsiHex(boldColor) + "\x1b[1m" + content + r.restoreAnsi()
 
 	case *ast.Emphasis:
 		content := r.renderInlines(n)
-		if n.Level == 2 {
-			// Bold: in Marp, bold inside headings uses highlight color, while body bold uses foreground color
-			boldColor := r.baseFgHex()
-			if r.inHeading {
-				boldColor = r.palette.Primary
-			}
-			return fgAnsiHex(boldColor) + "\x1b[1m" + content + r.restoreAnsi()
-		}
 		// Italic
 		return "\x1b[3m" + content + r.restoreAnsi()
 
 	case *ast.CodeSpan:
-		var codeBuf bytes.Buffer
-		for c := n.FirstChild(); c != nil; c = c.NextSibling() {
-			if t, ok := c.(*ast.Text); ok {
-				codeBuf.Write(t.Segment.Value(r.source))
-			} else if s, ok := c.(*ast.String); ok {
-				codeBuf.Write(s.Value)
-			}
-		}
+		codeStr := n.Value.Value(r.source)
 		bgHex := r.palette.InlineCodeBg
 		if bgHex == "" {
 			bgHex = r.palette.CodeBg
@@ -902,28 +928,25 @@ func (r *MarkdownRenderer) renderInline(node ast.Node) string {
 		if fgHex == "" {
 			fgHex = r.palette.Secondary
 		}
-		return bgAnsiHex(bgHex) + fgAnsiHex(fgHex) + " " + codeBuf.String() + " " + r.restoreAnsi()
+		return bgAnsiHex(bgHex) + fgAnsiHex(fgHex) + " " + codeStr + " " + r.restoreAnsi()
 
 	case *ast.Link:
 		text := r.renderInlines(n)
-		url := string(n.Destination)
+		url := n.Destination.Value(r.source)
 		if text == "" {
 			text = url
 		}
 		return fgAnsiHex(r.palette.Primary) + "\x1b[4m" + text + r.restoreAnsi()
 
 	case *ast.AutoLink:
-		url := string(n.URL(r.source))
+		url := n.Destination.Value(r.source)
+		if url == "" {
+			url = n.Label.Value(r.source)
+		}
 		return fgAnsiHex(r.palette.Primary) + "\x1b[4m" + url + r.restoreAnsi()
 
 	case *ast.Image:
 		return "\n" + r.renderImageBlock(n, false) + "\n"
-
-	case *extast.TaskCheckBox:
-		if n.IsChecked {
-			return fgAnsiHex(r.baseFgHex()) + "[x] " + r.restoreAnsi()
-		}
-		return fgAnsiHex(r.palette.Muted) + "[ ] " + r.restoreAnsi()
 
 	case *extast.Strikethrough:
 		content := r.renderInlines(n)

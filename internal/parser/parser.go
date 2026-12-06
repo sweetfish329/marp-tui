@@ -5,11 +5,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/yuin/goldmark"
-	"github.com/yuin/goldmark/ast"
-	"github.com/yuin/goldmark/extension"
-	goldmarkparser "github.com/yuin/goldmark/parser"
-	"github.com/yuin/goldmark/text"
+	"github.com/yuin/goldmark/v2/ast"
+	"github.com/yuin/goldmark/v2/extension"
+	goldmarkparser "github.com/yuin/goldmark/v2/parser"
 )
 
 // BgPosition defines where the background image should be placed.
@@ -47,21 +45,17 @@ type Slide struct {
 
 // MarpParser handles parsing Marp markdown presentations.
 type MarpParser struct {
-	md goldmark.Markdown
+	md goldmarkparser.Parser
 }
 
 // NewMarpParser creates a new parser configured with GFM extensions.
 func NewMarpParser() *MarpParser {
-	md := goldmark.New(
-		goldmark.WithExtensions(
-			extension.GFM,
-			extension.Table,
-			extension.Strikethrough,
-			extension.TaskList,
+	md := goldmarkparser.New(
+		goldmarkparser.WithExtensions(
+			extension.NewGFMParser(),
+			extension.NewTypographerParser(),
 		),
-		goldmark.WithParserOptions(
-			goldmarkparser.WithAutoHeadingID(),
-		),
+		goldmarkparser.WithAutoHeadingID(),
 	)
 	return &MarpParser{md: md}
 }
@@ -291,8 +285,7 @@ func (p *MarpParser) Parse(content string) ([]*Slide, error) {
 
 		// Parse AST
 		source := []byte(displayContent)
-		reader := text.NewReader(source)
-		doc := p.md.Parser().Parse(reader)
+		doc := p.md.Parse(source)
 
 		slides = append(slides, &Slide{
 			Index:         i + 1,
