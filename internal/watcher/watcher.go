@@ -15,6 +15,7 @@ type FileWatcher struct {
 	watcher    *fsnotify.Watcher
 	debounce   time.Duration
 	done       chan struct{}
+	closeOnce  sync.Once
 	mu         sync.Mutex
 	timer      *time.Timer
 }
@@ -95,11 +96,15 @@ func (fw *FileWatcher) Start(onChange func()) error {
 
 // Close stops watching and releases resources.
 func (fw *FileWatcher) Close() error {
-	close(fw.done)
-	fw.mu.Lock()
-	if fw.timer != nil {
-		fw.timer.Stop()
-	}
-	fw.mu.Unlock()
-	return fw.watcher.Close()
+	var err error
+	fw.closeOnce.Do(func() {
+		close(fw.done)
+		fw.mu.Lock()
+		if fw.timer != nil {
+			fw.timer.Stop()
+		}
+		fw.mu.Unlock()
+		err = fw.watcher.Close()
+	})
+	return err
 }

@@ -3,13 +3,15 @@ package renderer
 import (
 	"bytes"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 
 	"charm.land/lipgloss/v2"
+	"charm.land/lipgloss/v2/table"
 	"github.com/alecthomas/chroma/v2"
 	"github.com/alecthomas/chroma/v2/quick"
 	"github.com/alecthomas/chroma/v2/styles"
-	"github.com/charmbracelet/x/ansi"
 	"github.com/sweetfish329/marp-tui/internal/image"
 	"github.com/sweetfish329/marp-tui/internal/theme"
 	"github.com/yuin/goldmark/ast"
@@ -19,43 +21,47 @@ import (
 func init() {
 	// Register authentic Marp highlight.js (Sunburst / Gaia) syntax style matching VSCode Marp HTML output
 	styles.Register(chroma.MustNewStyle("marp-hljs", chroma.StyleEntries{
-		chroma.Text:                "#f8f8f8",
-		chroma.Comment:             "italic #aeaeae",
-		chroma.CommentSingle:       "italic #aeaeae",
-		chroma.CommentMultiline:    "italic #aeaeae",
-		chroma.Keyword:             "#e28964",
-		chroma.KeywordDeclaration:  "#e28964",
-		chroma.KeywordNamespace:    "#e28964",
-		chroma.KeywordType:         "#e28964",
-		chroma.Operator:            "#f8f8f8",
-		chroma.Punctuation:         "#f8f8f8",
-		chroma.Name:                "#f8f8f8",
-		chroma.NameFunction:        "#89bdff",
-		chroma.NameClass:           "#89bdff",
-		chroma.NameBuiltin:         "#89bdff",
-		chroma.NameVariable:        "#3e87e3",
-		chroma.NameTag:             "#89bdff",
-		chroma.NameAttribute:       "#cda869",
+		chroma.Text:                  "#f8f8f8",
+		chroma.Comment:               "italic #aeaeae",
+		chroma.CommentSingle:         "italic #aeaeae",
+		chroma.CommentMultiline:      "italic #aeaeae",
+		chroma.Keyword:               "#e28964",
+		chroma.KeywordDeclaration:    "#e28964",
+		chroma.KeywordNamespace:      "#e28964",
+		chroma.KeywordType:           "#e28964",
+		chroma.Operator:              "#f8f8f8",
+		chroma.Punctuation:           "#f8f8f8",
+		chroma.Name:                  "#f8f8f8",
+		chroma.NameFunction:          "#89bdff",
+		chroma.NameClass:             "#89bdff",
+		chroma.NameBuiltin:           "#89bdff",
+		chroma.NameVariable:          "#3e87e3",
+		chroma.NameTag:               "#89bdff",
+		chroma.NameAttribute:         "#cda869",
 		chroma.LiteralString:         "#65b042",
 		chroma.LiteralStringInterpol: "#daefa3",
 		chroma.LiteralNumber:         "#3387cc",
-		chroma.GenericInserted:     "#65b042",
-		chroma.GenericDeleted:      "#e28964",
+		chroma.GenericInserted:       "#65b042",
+		chroma.GenericDeleted:        "#e28964",
 	}))
 }
 
 // MarkdownRenderer converts a parsed Goldmark AST into styled terminal output matching Marp Core.
 type MarkdownRenderer struct {
-	palette     theme.Palette
-	imgRenderer *image.ImageRenderer
-	width       int
-	isLead      bool
-	isUncover   bool
-	inHeading   bool
-	activeBgHex string
-	activeFgHex string
-	source      []byte
-	listDepth   int
+	palette              theme.Palette
+	imgRenderer          *image.ImageRenderer
+	width                int
+	height               int
+	isLead               bool
+	isUncover            bool
+	inHeading            bool
+	activeBgHex          string
+	activeFgHex          string
+	source               []byte
+	listDepth            int
+	fragmentStep         int // -1 shows all items; >=0 shows up to fragmentStep fragmented items
+	fragmentSeen         int
+	matchHeadingImageBox bool
 }
 
 // NewMarkdownRenderer creates a new renderer with the given palette and content width.
@@ -65,12 +71,33 @@ func NewMarkdownRenderer(pal theme.Palette, imgRenderer *image.ImageRenderer, wi
 	}
 	isUncover := strings.HasPrefix(strings.ToLower(pal.Name), "uncover")
 	return &MarkdownRenderer{
-		palette:     pal,
-		imgRenderer: imgRenderer,
-		width:       width,
-		isLead:      isLead,
-		isUncover:   isUncover,
+		palette:      pal,
+		imgRenderer:  imgRenderer,
+		width:        width,
+		isLead:       isLead,
+		isUncover:    isUncover,
+		fragmentStep: -1,
 	}
+}
+
+// SetHeight sets the available slide content height in terminal rows for responsive heading
+// and inline image sizing.
+func (r *MarkdownRenderer) SetHeight(h int) {
+	if h > 0 {
+		r.height = h
+	}
+}
+
+// SetFragmentStep limits how many fragmented list items ('*' or ')') are revealed.
+// Negative values reveal all items.
+func (r *MarkdownRenderer) SetFragmentStep(step int) {
+	r.fragmentStep = step
+}
+
+// SetMatchHeadingImageBox pads text headings vertically to match vector heading image height
+// so transition animations keep identical slide geometry without coarse HalfBlock text.
+func (r *MarkdownRenderer) SetMatchHeadingImageBox(match bool) {
+	r.matchHeadingImageBox = match
 }
 
 func fgAnsiHex(hex string) string {
@@ -114,6 +141,7 @@ func (r *MarkdownRenderer) restoreAnsi() string {
 // RenderNode renders an AST node and its children.
 func (r *MarkdownRenderer) RenderNode(node ast.Node, source []byte) string {
 	r.source = source
+	r.fragmentSeen = 0
 	var blocks []string
 
 	for child := node.FirstChild(); child != nil; child = child.NextSibling() {
@@ -149,6 +177,43 @@ func (r *MarkdownRenderer) renderBlock(node ast.Node) string {
 	}
 }
 
+func (r *MarkdownRenderer) extractHeadingSpans(node ast.Node, bold bool) []HeadingSpan {
+	var spans []HeadingSpan
+	for child := node.FirstChild(); child != nil; child = child.NextSibling() {
+		switch n := child.(type) {
+		case *ast.Text:
+			txt := sanitizeTerminalText(string(n.Segment.Value(r.source)))
+			if n.SoftLineBreak() || n.HardLineBreak() {
+				txt += " "
+			}
+			if txt != "" {
+				spans = append(spans, HeadingSpan{Text: txt, Bold: bold})
+			}
+		case *ast.String:
+			if txt := sanitizeTerminalText(string(n.Value)); txt != "" {
+				spans = append(spans, HeadingSpan{Text: txt, Bold: bold})
+			}
+		case *ast.Emphasis:
+			spans = append(spans, r.extractHeadingSpans(n, bold || n.Level == 2)...)
+		case *ast.CodeSpan:
+			var buf bytes.Buffer
+			for c := n.FirstChild(); c != nil; c = c.NextSibling() {
+				if t, ok := c.(*ast.Text); ok {
+					buf.Write(t.Segment.Value(r.source))
+				} else if s, ok := c.(*ast.String); ok {
+					buf.Write(s.Value)
+				}
+			}
+			if txt := sanitizeTerminalText(buf.String()); txt != "" {
+				spans = append(spans, HeadingSpan{Text: txt, Bold: true})
+			}
+		default:
+			spans = append(spans, r.extractHeadingSpans(child, bold)...)
+		}
+	}
+	return spans
+}
+
 func (r *MarkdownRenderer) renderHeading(h *ast.Heading) string {
 	r.inHeading = true
 	text := r.renderInlines(h)
@@ -171,19 +236,25 @@ func (r *MarkdownRenderer) renderHeading(h *ast.Heading) string {
 		ruleColor = r.palette.Muted
 	}
 
+	centered := r.isLead || r.isUncover
+
 	// When a pixel-layer graphics protocol (Sixel, Kitty/Ghostty, iTerm2) is active,
-	// automatically render enlarged vector font headings for slide titles (H1 and H2).
-	// On character-cell terminals (HalfBlock), fall back cleanly to crisp Lip Gloss text.
-	if r.imgRenderer != nil && r.imgRenderer.IsOverlayProtocol() && h.Level <= 2 {
-		centered := r.isLead || r.isUncover
-		if imgStr, ok := RenderHeadingImage(r.imgRenderer, text, h.Level, r.width, headingColor, r.palette.Background, centered); ok {
-			if !centered && h.Level == 2 {
-				rule := lipgloss.NewStyle().
-					Foreground(lipgloss.Color(ruleColor)).
-					Render(strings.Repeat("─", r.width))
-				return imgStr + "\n" + rule
-			}
-			return imgStr
+	// automatically render enlarged vector font headings for slide titles (H1-H3)
+	// with the same visual decorations as text headings (left accent bar, rules, lead bars, bold highlight).
+	if r.imgRenderer != nil && r.imgRenderer.IsOverlayProtocol() && h.Level <= 3 {
+		opts := HeadingImageOptions{
+			Spans:       r.extractHeadingSpans(h, false),
+			Level:       h.Level,
+			MaxCellsW:   r.width,
+			ContentH:    r.height,
+			FgHex:       headingColor,
+			AccentHex:   accentColor,
+			BgHex:       r.palette.Background,
+			Center:      centered,
+			ShowLeftBar: !centered,
+		}
+		if imgStr, boxCellsW, ok := RenderHeadingImageStyled(r.imgRenderer, opts); ok {
+			return r.decorateHeading(h.Level, imgStr, boxCellsW, centered, accentColor, ruleColor)
 		}
 	}
 
@@ -191,84 +262,251 @@ func (r *MarkdownRenderer) renderHeading(h *ast.Heading) string {
 		Foreground(lipgloss.Color(headingColor)).
 		Bold(true)
 
-	if r.isLead || r.isUncover {
-		centeredStyle := style.Width(r.width).Align(lipgloss.Center)
-		rendered := centeredStyle.Render(text)
-		if h.Level == 1 {
-			textW := visualWidth(text)
-			barW := min(r.width, max(textW+10, 20))
+	padHeadingBox := func(rendered string) string {
+		if !r.matchHeadingImageBox || !IsHeadingImageEnabled() || h.Level > 3 {
+			return rendered
+		}
+		targetH := headingCellHeight(h.Level, r.width, r.height)
+		curH := strings.Count(rendered, "\n") + 1
+		if curH >= targetH {
+			return rendered
+		}
+		topPad := (targetH - curH) / 2
+		botPad := targetH - curH - topPad
+		return strings.Repeat("\n", topPad) + rendered + strings.Repeat("\n", botPad)
+	}
+
+	if centered {
+		rendered := style.Width(r.width).Align(lipgloss.Center).Render(text)
+		return r.decorateHeading(h.Level, padHeadingBox(rendered), visualWidth(text)+2, true, accentColor, ruleColor)
+	}
+
+	var prefixGlyph string
+	switch h.Level {
+	case 1:
+		prefixGlyph = "██ "
+	case 2:
+		prefixGlyph = "▌ "
+	default:
+		prefixGlyph = "▍ "
+	}
+	prefix := lipgloss.NewStyle().
+		Foreground(lipgloss.Color(accentColor)).
+		Bold(true).
+		Render(prefixGlyph)
+	return r.decorateHeading(h.Level, padHeadingBox(prefix+style.Render(text)), 0, false, accentColor, ruleColor)
+}
+
+func (r *MarkdownRenderer) decorateHeading(level int, content string, barContentW int, centered bool, accentColor, ruleColor string) string {
+	if centered {
+		if level == 1 {
+			barW := min(r.width, max(barContentW+8, 20))
 			bar := lipgloss.NewStyle().
 				Foreground(lipgloss.Color(accentColor)).
 				Width(r.width).
 				Align(lipgloss.Center).
 				Render(strings.Repeat("━", barW))
-			return bar + "\n" + rendered + "\n" + bar
+			return bar + "\n" + content + "\n" + bar
 		}
-		return rendered
+		return content
 	}
-
-	switch h.Level {
+	switch level {
 	case 1:
-		prefix := lipgloss.NewStyle().
-			Foreground(lipgloss.Color(accentColor)).
-			Bold(true).
-			Render("██ ")
-		rendered := prefix + style.Render(text)
 		rule := lipgloss.NewStyle().
 			Foreground(lipgloss.Color(accentColor)).
 			Render(strings.Repeat("━", r.width))
-		return rendered + "\n" + rule
+		return content + "\n" + rule
 	case 2:
-		prefix := lipgloss.NewStyle().
-			Foreground(lipgloss.Color(accentColor)).
-			Bold(true).
-			Render("▌ ")
-		rendered := prefix + style.Render(text)
 		rule := lipgloss.NewStyle().
 			Foreground(lipgloss.Color(ruleColor)).
 			Render(strings.Repeat("─", r.width))
-		return rendered + "\n" + rule
+		return content + "\n" + rule
 	default:
-		prefix := lipgloss.NewStyle().
-			Foreground(lipgloss.Color(accentColor)).
-			Bold(true).
-			Render("▍ ")
-		return prefix + style.Render(text)
+		return content
 	}
 }
 
 func (r *MarkdownRenderer) renderParagraph(p *ast.Paragraph) string {
-	content := r.renderInlines(p)
+	// Check whether the paragraph contains any inline image nodes.
+	// Image escape sequences (Kitty/Sixel/iTerm2) and multi-row HalfBlock art must not be
+	// passed through lipgloss Width() wrapping, which can corrupt escape streams or layout.
+	hasImage := false
+	for child := p.FirstChild(); child != nil; child = child.NextSibling() {
+		if _, ok := child.(*ast.Image); ok {
+			hasImage = true
+			break
+		}
+	}
+
 	style := lipgloss.NewStyle().
 		Foreground(lipgloss.Color(r.baseFgHex())).
 		Width(r.width)
 	if r.isLead || r.isUncover {
 		style = style.Align(lipgloss.Center)
 	}
-	return style.Render(content)
+
+	if !hasImage {
+		content := r.renderInlines(p)
+		return style.Render(content)
+	}
+
+	var blocks []string
+	var textBuf strings.Builder
+	flushText := func() {
+		txt := strings.TrimSpace(textBuf.String())
+		textBuf.Reset()
+		if txt != "" {
+			blocks = append(blocks, style.Render(txt))
+		}
+	}
+
+	for child := p.FirstChild(); child != nil; child = child.NextSibling() {
+		if imgNode, ok := child.(*ast.Image); ok {
+			flushText()
+			blocks = append(blocks, r.renderImageBlock(imgNode, true))
+		} else {
+			textBuf.WriteString(r.renderInline(child))
+		}
+	}
+	flushText()
+	return strings.Join(blocks, "\n")
+}
+
+// parseMarpImageSize parses Marp image sizing directives (e.g. w:400, width:50%, h:300, height:40%)
+// from an image's alt text and computes target cell bounds inside (slideW, slideH).
+func parseMarpImageSize(alt string, slideW, slideH int) (int, int) {
+	defaultH := 12
+	if slideH > 0 {
+		defaultH = max(6, int(math.Round(float64(slideH)*0.55)))
+	}
+	maxW := max(8, slideW)
+	maxH := max(4, defaultH)
+
+	targetW := maxW
+	targetH := maxH
+	hasExplicitW := false
+	hasExplicitH := false
+
+	for _, tok := range strings.Fields(alt) {
+		lower := strings.ToLower(tok)
+		var val string
+		isW, isH := false, false
+		switch {
+		case strings.HasPrefix(lower, "w:"):
+			isW = true
+			val = lower[2:]
+		case strings.HasPrefix(lower, "width:"):
+			isW = true
+			val = lower[6:]
+		case strings.HasPrefix(lower, "h:"):
+			isH = true
+			val = lower[2:]
+		case strings.HasPrefix(lower, "height:"):
+			isH = true
+			val = lower[7:]
+		default:
+			continue
+		}
+
+		if strings.HasSuffix(val, "%") {
+			pct, err := strconv.ParseFloat(strings.TrimSuffix(val, "%"), 64)
+			if err != nil || pct <= 0 {
+				continue
+			}
+			if isW {
+				targetW = min(maxW, max(4, int(math.Round(float64(maxW)*pct/100.0))))
+				hasExplicitW = true
+			} else if isH {
+				baseH := maxH
+				if slideH > 0 {
+					baseH = slideH
+				}
+				targetH = min(baseH, max(3, int(math.Round(float64(baseH)*pct/100.0))))
+				hasExplicitH = true
+			}
+		} else {
+			px, err := strconv.ParseFloat(strings.TrimSuffix(val, "px"), 64)
+			if err != nil || px <= 0 {
+				continue
+			}
+			if isW {
+				// Standard Marp slide canvas is 1280x720
+				targetW = min(maxW, max(4, int(math.Round(float64(maxW)*px/1280.0))))
+				hasExplicitW = true
+			} else if isH {
+				baseH := maxH
+				if slideH > 0 {
+					baseH = slideH
+				}
+				targetH = min(baseH, max(3, int(math.Round(float64(baseH)*px/720.0))))
+				hasExplicitH = true
+			}
+		}
+	}
+
+	// If only height was specified, allow full slide width; if only width was specified, allow generous height.
+	if hasExplicitH && !hasExplicitW {
+		targetW = maxW
+	}
+	if hasExplicitW && !hasExplicitH && slideH > 0 {
+		targetH = max(defaultH, int(math.Round(float64(slideH)*0.70)))
+	}
+	return targetW, targetH
+}
+
+func (r *MarkdownRenderer) renderImageBlock(n *ast.Image, centerStandalone bool) string {
+	url := string(n.Destination)
+	alt := strings.TrimSpace(r.renderInlines(n))
+
+	if r.imgRenderer != nil {
+		maxW, maxH := parseMarpImageSize(alt, r.width, r.height)
+		rendered, usedW, usedH, err := r.imgRenderer.RenderFitted(url, maxW, maxH, r.palette.Background)
+		if err == nil && rendered != "" {
+			leftCols := 0
+			if (centerStandalone || r.isLead || r.isUncover || r.palette.CenterContent) && usedW > 0 && usedW < r.width {
+				leftCols = (r.width - usedW) / 2
+			}
+
+			if r.imgRenderer.IsOverlayProtocol() {
+				return formatOverlayBlock(rendered, leftCols, usedH)
+			}
+
+			// HalfBlock multi-line art: indent each row for horizontal alignment
+			if leftCols > 0 {
+				pad := strings.Repeat(" ", leftCols)
+				lines := strings.Split(rendered, "\n")
+				for i, l := range lines {
+					lines[i] = pad + l
+				}
+				return strings.Join(lines, "\n")
+			}
+			return rendered
+		}
+	}
+
+	if alt == "" {
+		alt = url
+	}
+	return fmt.Sprintf("[image: %s]", alt)
+}
+
+func (r *MarkdownRenderer) extractBlockLines(n ast.Node) string {
+	var codeBuf bytes.Buffer
+	l := n.Lines().Len()
+	for i := 0; i < l; i++ {
+		line := n.Lines().At(i)
+		codeBuf.Write(line.Value(r.source))
+	}
+	return strings.ReplaceAll(codeBuf.String(), "\t", "    ")
 }
 
 func (r *MarkdownRenderer) renderFencedCodeBlock(n *ast.FencedCodeBlock) string {
 	lang := strings.TrimSpace(string(n.Language(r.source)))
-	var codeBuf bytes.Buffer
-	l := n.Lines().Len()
-	for i := 0; i < l; i++ {
-		line := n.Lines().At(i)
-		codeBuf.Write(line.Value(r.source))
-	}
-	code := strings.ReplaceAll(codeBuf.String(), "\t", "    ")
-	return r.formatCodeBlock(code, lang)
+	return r.formatCodeBlock(r.extractBlockLines(n), lang)
 }
 
 func (r *MarkdownRenderer) renderCodeBlock(n *ast.CodeBlock) string {
-	var codeBuf bytes.Buffer
-	l := n.Lines().Len()
-	for i := 0; i < l; i++ {
-		line := n.Lines().At(i)
-		codeBuf.Write(line.Value(r.source))
-	}
-	code := strings.ReplaceAll(codeBuf.String(), "\t", "    ")
-	return r.formatCodeBlock(code, "")
+	return r.formatCodeBlock(r.extractBlockLines(n), "")
 }
 
 // formatCodeBlock renders a flat, full-width Marp-authentic code block with solid background fill.
@@ -411,7 +649,8 @@ func (r *MarkdownRenderer) renderList(l *ast.List) string {
 	r.listDepth++
 	defer func() { r.listDepth-- }()
 
-	var sb strings.Builder
+	isFragment := l.Marker == '*' || l.Marker == ')'
+	var renderedItems []string
 	idx := l.Start
 	if idx <= 0 {
 		idx = 1
@@ -433,6 +672,13 @@ func (r *MarkdownRenderer) renderList(l *ast.List) string {
 			bullet = "▪ "
 		}
 
+		if isFragment {
+			r.fragmentSeen++
+			if r.fragmentStep >= 0 && r.fragmentSeen > r.fragmentStep {
+				continue
+			}
+		}
+
 		indent := strings.Repeat("  ", r.listDepth)
 		bulletStyled := fgAnsiHex(r.palette.Foreground) + "\x1b[1m" + bullet + "\x1b[0m"
 		prefixW := lipgloss.Width(indent) + lipgloss.Width(bullet)
@@ -440,29 +686,27 @@ func (r *MarkdownRenderer) renderList(l *ast.List) string {
 		itemContent := r.renderListItem(li, max(16, r.width-prefixW))
 		itemLines := strings.Split(itemContent, "\n")
 
+		var itemSb strings.Builder
 		for i, line := range itemLines {
 			if i == 0 {
-				sb.WriteString(indent + bulletStyled + fgAnsiHex(r.palette.Foreground) + line + "\x1b[0m")
+				itemSb.WriteString(indent + bulletStyled + fgAnsiHex(r.palette.Foreground) + line + "\x1b[0m")
 			} else {
 				// Hanging indent for wrapped lines or nested lists
-				if strings.HasPrefix( strings.TrimLeft(line, " "), "• ") ||
+				if strings.HasPrefix(strings.TrimLeft(line, " "), "• ") ||
 					strings.HasPrefix(strings.TrimLeft(line, " "), "◦ ") ||
 					strings.HasPrefix(strings.TrimLeft(line, " "), "▪ ") {
-					sb.WriteString(line)
+					itemSb.WriteString(line)
 				} else {
-					sb.WriteString(indent + strings.Repeat(" ", lipgloss.Width(bullet)) + fgAnsiHex(r.palette.Foreground) + line + "\x1b[0m")
+					itemSb.WriteString(indent + strings.Repeat(" ", lipgloss.Width(bullet)) + fgAnsiHex(r.palette.Foreground) + line + "\x1b[0m")
 				}
 			}
 			if i+1 < len(itemLines) {
-				sb.WriteString("\n")
+				itemSb.WriteString("\n")
 			}
 		}
-
-		if child.NextSibling() != nil {
-			sb.WriteString("\n")
-		}
+		renderedItems = append(renderedItems, itemSb.String())
 	}
-	return sb.String()
+	return strings.Join(renderedItems, "\n")
 }
 
 func (r *MarkdownRenderer) renderListItem(li *ast.ListItem, availW int) string {
@@ -497,6 +741,15 @@ func (r *MarkdownRenderer) renderTable(t *extast.Table) string {
 	var headers []string
 	var rawRows [][]ast.Node
 
+	reinjectCellStyle := func(text, bgHex, fgHex string, bold bool) string {
+		reinject := "\x1b[0m" + bgAnsiHex(bgHex) + fgAnsiHex(fgHex)
+		if bold {
+			reinject += "\x1b[1m"
+		}
+		fixed := strings.ReplaceAll(text, "\x1b[0m", reinject)
+		return strings.ReplaceAll(fixed, "\x1b[m", reinject)
+	}
+
 	for child := t.FirstChild(); child != nil; child = child.NextSibling() {
 		if th, ok := child.(*extast.TableHeader); ok {
 			r.activeBgHex = r.palette.TableHeaderBg
@@ -507,7 +760,7 @@ func (r *MarkdownRenderer) renderTable(t *extast.Table) string {
 				} else {
 					alignments = append(alignments, extast.AlignNone)
 				}
-				headers = append(headers, r.renderInlines(cell))
+				headers = append(headers, reinjectCellStyle(r.renderInlines(cell), r.palette.TableHeaderBg, r.palette.TableHeaderFg, true))
 			}
 			r.activeBgHex = ""
 			r.activeFgHex = ""
@@ -543,12 +796,10 @@ func (r *MarkdownRenderer) renderTable(t *extast.Table) string {
 		r.activeBgHex = rowBg
 		r.activeFgHex = r.palette.Foreground
 
-		var row []string
+		row := make([]string, numCols)
 		for colIdx := 0; colIdx < numCols; colIdx++ {
 			if colIdx < len(rNodes) {
-				row = append(row, r.renderInlines(rNodes[colIdx]))
-			} else {
-				row = append(row, "")
+				row[colIdx] = reinjectCellStyle(r.renderInlines(rNodes[colIdx]), rowBg, r.palette.Foreground, false)
 			}
 		}
 		rows = append(rows, row)
@@ -556,217 +807,48 @@ func (r *MarkdownRenderer) renderTable(t *extast.Table) string {
 	r.activeBgHex = ""
 	r.activeFgHex = ""
 
-	// Calculate natural column widths
-	naturalW := make([]int, numCols)
-	for c := 0; c < numCols; c++ {
-		if c < len(headers) {
-			if w := lipgloss.Width(headers[c]); w > naturalW[c] {
-				naturalW[c] = w
-			}
-		}
-		for _, row := range rows {
-			if c < len(row) {
-				if w := lipgloss.Width(row[c]); w > naturalW[c] {
-					naturalW[c] = w
+	tbl := table.New().
+		Border(lipgloss.NormalBorder()).
+		BorderStyle(lipgloss.NewStyle().Foreground(lipgloss.Color(r.palette.TableBorder))).
+		BorderRow(false).
+		Width(r.width).
+		Wrap(true).
+		StyleFunc(func(row, col int) lipgloss.Style {
+			s := lipgloss.NewStyle().Padding(0, 1)
+			if col >= 0 && col < len(alignments) {
+				switch alignments[col] {
+				case extast.AlignCenter:
+					s = s.Align(lipgloss.Center)
+				case extast.AlignRight:
+					s = s.Align(lipgloss.Right)
+				default:
+					s = s.Align(lipgloss.Left)
 				}
 			}
-		}
-		if naturalW[c] < 4 {
-			naturalW[c] = 4
-		}
-	}
-
-	// Each column has 1 space left & right padding (+2), plus numCols+1 vertical borders
-	overhead := (numCols * 2) + (numCols + 1)
-	availContentW := r.width - overhead
-	if availContentW < numCols*4 {
-		availContentW = numCols * 4
-	}
-
-	sumNatural := 0
-	for _, w := range naturalW {
-		sumNatural += w
-	}
-
-	colW := make([]int, numCols)
-	if sumNatural <= availContentW {
-		// Expand columns proportionally to fill the slide width like Marp
-		extra := availContentW - sumNatural
-		used := 0
-		for c := 0; c < numCols; c++ {
-			add := (extra * naturalW[c]) / max(1, sumNatural)
-			if c == numCols-1 {
-				add = extra - used
+			if row == table.HeaderRow {
+				return s.
+					Foreground(lipgloss.Color(r.palette.TableHeaderFg)).
+					Background(lipgloss.Color(r.palette.TableHeaderBg)).
+					Bold(true)
 			}
-			colW[c] = naturalW[c] + add
-			used += add
-		}
-	} else {
-		// Shrink widest columns iteratively (water-filling) so total width equals availContentW exactly
-		copy(colW, naturalW)
-		curSum := sumNatural
-		minColW := max(2, min(4, availContentW/max(1, numCols)))
-		for curSum > availContentW {
-			maxIdx := -1
-			maxVal := minColW
-			for c := 0; c < numCols; c++ {
-				if colW[c] > maxVal {
-					maxVal = colW[c]
-					maxIdx = c
-				}
+			rowBg := r.palette.TableOddBg
+			if row%2 == 1 {
+				rowBg = r.palette.TableEvenBg
 			}
-			if maxIdx == -1 {
-				break
-			}
-			colW[maxIdx]--
-			curSum--
-		}
-	}
+			return s.
+				Foreground(lipgloss.Color(r.palette.Foreground)).
+				Background(lipgloss.Color(rowBg))
+		})
 
-	borderFg := fgAnsiHex(r.palette.TableBorder)
-	var out []string
-
-	drawHorizBorder := func(left, mid, right, fill string) string {
-		var sb strings.Builder
-		sb.WriteString(borderFg + left)
-		for c := 0; c < numCols; c++ {
-			sb.WriteString(strings.Repeat(fill, colW[c]+2))
-			if c+1 < numCols {
-				sb.WriteString(mid)
-			}
-		}
-		sb.WriteString(right + "\x1b[0m")
-		return sb.String()
-	}
-
-	wrapCellLines := func(text string, width int) []string {
-		if width <= 0 {
-			return []string{""}
-		}
-		if lipgloss.Width(text) <= width {
-			return []string{text}
-		}
-		wrapped := strings.Split(ansi.Wordwrap(text, width, " /"), "\n")
-		maxLinesPerCell := 2
-		if r.width < 64 {
-			maxLinesPerCell = 1
-		}
-		if len(wrapped) > maxLinesPerCell {
-			tail := strings.Join(wrapped[maxLinesPerCell-1:], " ")
-			wrapped = append(wrapped[:maxLinesPerCell-1], tail)
-		}
-		for i, line := range wrapped {
-			line = strings.TrimSpace(line)
-			if lipgloss.Width(line) > width {
-				dots := ".."
-				if width <= 2 {
-					dots = ""
-				}
-				line = ansi.Truncate(line, width, dots)
-			}
-			wrapped[i] = line
-		}
-		return wrapped
-	}
-
-	formatCellLine := func(text string, width int, align extast.Alignment, bgHex, fgHex string, bold bool) string {
-		bgSeq := bgAnsiHex(bgHex)
-		fgSeq := fgAnsiHex(fgHex)
-		boldSeq := ""
-		if bold {
-			boldSeq = "\x1b[1m"
-		}
-		reinject := "\x1b[0m" + bgSeq + fgSeq + boldSeq
-
-		if lipgloss.Width(text) > width {
-			dots := ".."
-			if width <= 2 {
-				dots = ""
-			}
-			text = ansi.Truncate(text, width, dots)
-		}
-
-		visW := lipgloss.Width(text)
-		padTotal := max(0, width-visW)
-
-		leftPad := 0
-		rightPad := padTotal
-		switch align {
-		case extast.AlignCenter:
-			leftPad = padTotal / 2
-			rightPad = padTotal - leftPad
-		case extast.AlignRight:
-			leftPad = padTotal
-			rightPad = 0
-		}
-
-		fixed := strings.ReplaceAll(text, "\x1b[0m", reinject)
-		fixed = strings.ReplaceAll(fixed, "\x1b[m", reinject)
-
-		return bgSeq + fgSeq + boldSeq +
-			" " + strings.Repeat(" ", leftPad) + fixed + bgSeq + fgSeq + boldSeq + strings.Repeat(" ", rightPad) + " " +
-			"\x1b[0m"
-	}
-
-	renderRowCells := func(cells []string, bgHex, fgHex string, bold bool, isHeader bool) []string {
-		colLines := make([][]string, numCols)
-		rowHeight := 1
-		for c := 0; c < numCols; c++ {
-			cellTxt := ""
-			if c < len(cells) {
-				cellTxt = cells[c]
-			}
-			lines := wrapCellLines(cellTxt, colW[c])
-			colLines[c] = lines
-			if len(lines) > rowHeight {
-				rowHeight = len(lines)
-			}
-		}
-
-		borderCellBg := bgAnsiHex(bgHex)
-		renderedLines := make([]string, 0, rowHeight)
-		for lineIdx := 0; lineIdx < rowHeight; lineIdx++ {
-			var sb strings.Builder
-			sb.WriteString(borderCellBg + borderFg + "│\x1b[0m")
-			for c := 0; c < numCols; c++ {
-				seg := ""
-				if lineIdx < len(colLines[c]) {
-					seg = colLines[c][lineIdx]
-				}
-				align := alignments[c]
-				if isHeader && align == extast.AlignNone {
-					align = extast.AlignLeft
-				}
-				sb.WriteString(formatCellLine(seg, colW[c], align, bgHex, fgHex, bold))
-				sb.WriteString(borderCellBg + borderFg + "│\x1b[0m")
-			}
-			renderedLines = append(renderedLines, sb.String())
-		}
-		return renderedLines
-	}
-
-	// Top border
-	out = append(out, drawHorizBorder("┌", "┬", "┐", "─"))
-
-	// Header row
 	if len(headers) > 0 {
-		out = append(out, renderRowCells(headers, r.palette.TableHeaderBg, r.palette.TableHeaderFg, true, true)...)
-		out = append(out, drawHorizBorder("├", "┼", "┤", "─"))
-	}
-
-	// Body rows (clean Marp zebra stripes without heavy horizontal row dividers between every single data row)
-	for rowIdx, row := range rows {
-		rowBg := r.palette.TableOddBg
-		if rowIdx%2 == 1 {
-			rowBg = r.palette.TableEvenBg
+		for len(headers) < numCols {
+			headers = append(headers, "")
 		}
-		out = append(out, renderRowCells(row, rowBg, r.palette.Foreground, false, false)...)
+		tbl = tbl.Headers(headers...)
 	}
+	tbl = tbl.Rows(rows...)
 
-	// Bottom border
-	out = append(out, drawHorizBorder("└", "┴", "┘", "─"))
-
-	return strings.Join(out, "\n")
+	return tbl.Render()
 }
 
 func (r *MarkdownRenderer) renderInlines(node ast.Node) string {
@@ -835,18 +917,7 @@ func (r *MarkdownRenderer) renderInline(node ast.Node) string {
 		return fgAnsiHex(r.palette.Primary) + "\x1b[4m" + url + r.restoreAnsi()
 
 	case *ast.Image:
-		url := string(n.Destination)
-		if r.imgRenderer != nil {
-			rendered, err := r.imgRenderer.Render(url, 20, 10, r.palette.Background)
-			if err == nil && rendered != "" {
-				return "\n" + rendered + "\n"
-			}
-		}
-		alt := r.renderInlines(n)
-		if alt == "" {
-			alt = url
-		}
-		return fmt.Sprintf("[ 🖼 %s ]", alt)
+		return "\n" + r.renderImageBlock(n, false) + "\n"
 
 	case *extast.TaskCheckBox:
 		if n.IsChecked {
@@ -874,18 +945,4 @@ func sanitizeTerminalText(s string) string {
 // visualWidth returns the rendered cell width of s in modern terminals.
 func visualWidth(s string) int {
 	return lipgloss.Width(s)
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }

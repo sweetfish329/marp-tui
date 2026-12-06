@@ -1,6 +1,11 @@
 package renderer
 
 import (
+	stdimage "image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -91,17 +96,26 @@ This is the left side text content.
 
 func TestRenderHeadingImage(t *testing.T) {
 	imgR := image.NewImageRendererWithProtocol(".", image.ProtocolSixel)
+	opts := HeadingImageOptions{
+		Spans:     []HeadingSpan{{Text: "Marp TUI 見出しテスト"}},
+		Level:     1,
+		MaxCellsW: 60,
+		FgHex:     "#2196F3",
+		AccentHex: "#2196F3",
+		BgHex:     "#F5F6F8",
+		Center:    true,
+	}
 
-	// 1. Generate image of enlarged font (Level 1 has cellH 5)
-	img, cellH := GenerateHeadingImage("Marp TUI 見出しテスト", 1, 60, "#2196F3", "#F5F6F8", true)
+	// 1. Generate image of enlarged font (Level 1 has default cellH 5)
+	img, _, cellH := generateDecoratedHeadingImage(opts, 0, 14, 24)
 	if img == nil || cellH != 5 {
 		t.Fatalf("expected non-nil image with cellH 5, got %d", cellH)
 	}
 
 	// 2. Render through Sixel protocol
-	sixelStr, ok := RenderHeadingImage(imgR, "Marp TUI 見出しテスト", 1, 60, "#2196F3", "#F5F6F8", true)
+	sixelStr, _, ok := RenderHeadingImageStyled(imgR, opts)
 	if !ok || sixelStr == "" {
-		t.Fatalf("expected RenderHeadingImage to succeed")
+		t.Fatalf("expected RenderHeadingImageStyled to succeed")
 	}
 	trimmed := strings.TrimLeft(sixelStr, " ")
 	if !strings.HasPrefix(trimmed, "\x1bP") {
@@ -110,7 +124,7 @@ func TestRenderHeadingImage(t *testing.T) {
 
 	// 3. HalfBlock protocol skips heading rasterization cleanly so standard text fallback is used
 	imgRHalf := image.NewImageRendererWithProtocol(".", image.ProtocolHalfBlock)
-	if _, okHalf := RenderHeadingImage(imgRHalf, "Marp TUI", 1, 60, "#2196F3", "#F5F6F8", true); okHalf {
+	if _, _, okHalf := RenderHeadingImageStyled(imgRHalf, opts); okHalf {
 		t.Errorf("expected HalfBlock protocol to skip rasterized heading image")
 	}
 }
@@ -144,12 +158,12 @@ Presented with Go 1.27
 		if strings.Contains(stageStr, "\x1bP") || strings.Contains(stageStr, "\x1b_G") {
 			t.Errorf("[%s] expected graphic sequences to be extracted out of cell stage", proto)
 		}
-		// Expect 1 title overlay (H1 "Marp TUI") while H3 subtitle stays crisp native text
-		if len(overlays) != 1 {
-			t.Fatalf("[%s] expected 1 extracted H1 title overlay, got %d", proto, len(overlays))
+		// Expect 2 heading overlays (H1 "Marp TUI" and H3 subtitle) while body paragraph stays crisp native text
+		if len(overlays) != 2 {
+			t.Fatalf("[%s] expected 2 extracted heading overlays (H1+H3), got %d", proto, len(overlays))
 		}
-		if !strings.Contains(stageStr, "High-Fidelity") {
-			t.Errorf("[%s] expected H3 subtitle to render as crisp native text", proto)
+		if !strings.Contains(stageStr, "Presented with Go 1.27") {
+			t.Errorf("[%s] expected body paragraph to render as crisp native text", proto)
 		}
 		if overlays[0].Col <= 10 {
 			t.Errorf("[%s] expected centered H1 overlay column > 10, got %d", proto, overlays[0].Col)
@@ -223,5 +237,267 @@ theme: default
 				t.Errorf("[%dx%d] row %d visual width mismatch: got %d, want %d", dims[0], dims[1], i, w, expectedWidth)
 			}
 		}
+	}
+}
+
+func TestHeadingAutoResize(t *testing.T) {
+	smallH1 := headingCellHeight(1, 60, 14)
+	stdH1 := headingCellHeight(1, 100, 26)
+	largeH1 := headingCellHeight(1, 140, 42)
+	if !(smallH1 < stdH1 && stdH1 < largeH1) {
+		t.Errorf("expected H1 cell height to scale with contentH: small=%d std=%d large=%d", smallH1, stdH1, largeH1)
+	}
+
+	h1 := headingCellHeight(1, 100, 28)
+	h2 := headingCellHeight(2, 100, 28)
+	h3 := headingCellHeight(3, 100, 28)
+	if !(h1 > h2 && h2 >= h3) {
+		t.Errorf("expected H1 > H2 >= H3 scaling, got H1=%d H2=%d H3=%d", h1, h2, h3)
+	}
+
+	imgR := image.NewImageRendererWithProtocol(".", image.ProtocolKitty)
+	imgR.SetCellSize(10, 20)
+	smallStr, _, ok1 := RenderHeadingImageStyled(imgR, HeadingImageOptions{
+		Spans:     []HeadingSpan{{Text: "Auto Resize"}},
+		Level:     1,
+		MaxCellsW: 60,
+		ContentH:  14,
+		FgHex:     "#FFFFFF",
+		AccentHex: "#FFFFFF",
+		BgHex:     "#000000",
+		Center:    true,
+	})
+	largeStr, _, ok2 := RenderHeadingImageStyled(imgR, HeadingImageOptions{
+		Spans:     []HeadingSpan{{Text: "Auto Resize"}},
+		Level:     1,
+		MaxCellsW: 120,
+		ContentH:  40,
+		FgHex:     "#FFFFFF",
+		AccentHex: "#FFFFFF",
+		BgHex:     "#000000",
+		Center:    true,
+	})
+	if !ok1 || !ok2 {
+		t.Fatalf("expected RenderHeadingImageStyled to succeed for both sizes")
+	}
+	if strings.Count(smallStr, "\n")+1 >= strings.Count(largeStr, "\n")+1 {
+		t.Errorf("expected larger viewport to reserve more heading rows: small=%d large=%d",
+			strings.Count(smallStr, "\n")+1, strings.Count(largeStr, "\n")+1)
+	}
+}
+
+func TestParseMarpImageSize(t *testing.T) {
+	w, h := parseMarpImageSize("w:640", 100, 30)
+	if w != 50 {
+		t.Errorf("expected w:640 on width 100 to map to 50 cells, got %d", w)
+	}
+	if h < 16 {
+		t.Errorf("expected generous height when only width is specified, got %d", h)
+	}
+
+	wPct, hPct := parseMarpImageSize("width:50% height:50%", 100, 30)
+	if wPct != 50 || hPct != 15 {
+		t.Errorf("expected width:50%% height:50%% -> (50, 15), got (%d, %d)", wPct, hPct)
+	}
+}
+
+func TestInlinePNGImageRendering(t *testing.T) {
+	tmpDir := t.TempDir()
+	imgPath := filepath.Join(tmpDir, "diagram.png")
+
+	rgba := stdimage.NewRGBA(stdimage.Rect(0, 0, 320, 160))
+	for y := 0; y < 160; y++ {
+		for x := 0; x < 320; x++ {
+			rgba.SetRGBA(x, y, color.RGBA{R: 33, G: 150, B: 243, A: 255})
+		}
+	}
+	f, err := os.Create(imgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(f, rgba); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	doc := `---
+marp: true
+theme: default
+---
+## Diagram Slide
+
+![w:480](diagram.png)
+
+Caption below image.
+`
+	p := parser.NewMarpParser()
+	slides, err := p.Parse(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Kitty overlay mode: H2 heading + inline PNG should both be extracted as overlays without overlapping caption
+	imgRKitty := image.NewImageRendererWithProtocol(tmpDir, image.ProtocolKitty)
+	imgRKitty.SetCellSize(10, 20)
+	srKitty := NewSlideRenderer(imgRKitty)
+	stageKitty, overlaysKitty := srKitty.RenderSlideWithOverlays(slides[0], 1, 120, 36, false, "")
+	if len(overlaysKitty) != 2 {
+		t.Fatalf("expected 2 Kitty overlays (H2 + PNG), got %d", len(overlaysKitty))
+	}
+	if !strings.Contains(overlaysKitty[1].Seq, "\x1b_G") {
+		t.Errorf("expected second overlay to be Kitty PNG sequence")
+	}
+	if !strings.Contains(stageKitty, "Caption below image.") {
+		t.Errorf("expected caption text below PNG image to remain intact")
+	}
+	if strings.Contains(stageKitty, "\x1b_G") {
+		t.Errorf("expected no raw Kitty sequences left in cell stage")
+	}
+
+	// 2. HalfBlock fallback mode: inline PNG should render using half-block art without breaking layout
+	imgRHalf := image.NewImageRendererWithProtocol(tmpDir, image.ProtocolHalfBlock)
+	srHalf := NewSlideRenderer(imgRHalf)
+	stageHalf, overlaysHalf := srHalf.RenderSlideWithOverlays(slides[0], 1, 120, 36, false, "")
+	if len(overlaysHalf) != 0 {
+		t.Errorf("expected 0 overlays in HalfBlock mode, got %d", len(overlaysHalf))
+	}
+	if !strings.Contains(stageHalf, "▀") {
+		t.Errorf("expected HalfBlock PNG rendering to contain ▀ characters")
+	}
+	if !strings.Contains(stageHalf, "Caption below image.") {
+		t.Errorf("expected caption text below HalfBlock PNG image to remain intact")
+	}
+}
+
+func TestHeadingImageDecorationsMatchTextMode(t *testing.T) {
+	// 1. Verify left accent bar pixels and bold highlight pixels on canvas
+	opts := HeadingImageOptions{
+		Spans: []HeadingSpan{
+			{Text: "Normal ", Bold: false},
+			{Text: "Highlight", Bold: true},
+		},
+		Level:       1,
+		MaxCellsW:   80,
+		ContentH:    26,
+		FgHex:       "#FFFFFF",
+		AccentHex:   "#FF5500",
+		BgHex:       "#111111",
+		Center:      false,
+		ShowLeftBar: true,
+	}
+	img, boxW, cellH := generateDecoratedHeadingImage(opts, 5, 10, 20)
+	if img == nil || boxW <= 0 || cellH != 5 {
+		t.Fatalf("expected valid decorated heading image, got boxW=%d cellH=%d", boxW, cellH)
+	}
+	rgba, ok := img.(*stdimage.RGBA)
+	if !ok {
+		t.Fatalf("expected *image.RGBA canvas")
+	}
+	hasLeftBar := false
+	hasFgText := false
+	hasBoldAccent := false
+	b := rgba.Bounds()
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			c := rgba.RGBAAt(x, y)
+			if c.A < 200 {
+				continue
+			}
+			if x < 12 && c.R == 0xFF && c.G == 0x55 && c.B == 0x00 {
+				hasLeftBar = true
+			}
+			if x >= 20 && c.R == 0xFF && c.G == 0xFF && c.B == 0xFF {
+				hasFgText = true
+			}
+			if x >= 20 && c.R == 0xFF && c.G == 0x55 && c.B == 0x00 {
+				hasBoldAccent = true
+			}
+		}
+	}
+	if !hasLeftBar {
+		t.Errorf("expected left accent bar pixels in #FF5500 on left edge")
+	}
+	if !hasFgText {
+		t.Errorf("expected normal text pixels in #FFFFFF")
+	}
+	if !hasBoldAccent {
+		t.Errorf("expected bold span pixels in accent color #FF5500")
+	}
+
+	// 2. Verify Lead H1 top/bottom bars and standard H1/H2 underline rules in Kitty mode
+	doc := `---
+marp: true
+theme: gaia
+---
+<!-- _class: lead -->
+# Lead **Title**
+
+---
+
+# Standard H1
+
+## Standard H2
+`
+	p := parser.NewMarpParser()
+	slides, err := p.Parse(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imgR := image.NewImageRendererWithProtocol(".", image.ProtocolKitty)
+	imgR.SetCellSize(10, 20)
+	sr := NewSlideRenderer(imgR)
+
+	leadStage, leadOverlays := sr.RenderSlideWithOverlays(slides[0], 2, 120, 36, false, "")
+	if len(leadOverlays) != 1 {
+		t.Fatalf("expected 1 lead H1 overlay, got %d", len(leadOverlays))
+	}
+	if strings.Count(leadStage, "━━━━") < 2 {
+		t.Errorf("expected Lead H1 image heading to have top and bottom accent bars")
+	}
+
+	stdStage, stdOverlays := sr.RenderSlideWithOverlays(slides[1], 2, 120, 36, false, "")
+	if len(stdOverlays) != 2 {
+		t.Fatalf("expected 2 overlays (H1 + H2) on standard slide, got %d", len(stdOverlays))
+	}
+	if !strings.Contains(stdStage, "━━━━") {
+		t.Errorf("expected standard H1 image heading to have bottom ━ rule")
+	}
+	if !strings.Contains(stdStage, "────") {
+		t.Errorf("expected standard H2 image heading to have bottom ─ rule")
+	}
+}
+
+func TestFragmentListStepRendering(t *testing.T) {
+	doc := `---
+marp: true
+---
+# Fragments
+
+* Alpha
+* Beta
+* Gamma
+`
+	p := parser.NewMarpParser()
+	slides, err := p.Parse(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imgR := image.NewImageRendererWithProtocol(".", image.ProtocolHalfBlock)
+	sr := NewSlideRenderer(imgR)
+
+	s0, _ := sr.RenderSlideWithStep(slides[0], 1, 80, 24, false, "", 0)
+	if strings.Contains(s0, "Alpha") || strings.Contains(s0, "Beta") {
+		t.Errorf("expected step 0 to hide all fragment items")
+	}
+
+	s1, _ := sr.RenderSlideWithStep(slides[0], 1, 80, 24, false, "", 1)
+	if !strings.Contains(s1, "Alpha") || strings.Contains(s1, "Beta") {
+		t.Errorf("expected step 1 to reveal only Alpha")
+	}
+
+	s3, _ := sr.RenderSlideWithStep(slides[0], 1, 80, 24, false, "", 3)
+	if !strings.Contains(s3, "Alpha") || !strings.Contains(s3, "Beta") || !strings.Contains(s3, "Gamma") {
+		t.Errorf("expected step 3 to reveal all fragment items")
 	}
 }

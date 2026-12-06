@@ -156,3 +156,64 @@ func TestEncodeSixelTransparentRoundTrip(t *testing.T) {
 		t.Errorf("expected right-side bar pixel (90,18) to match red-orange, got %+v", rightSample)
 	}
 }
+
+func TestEncodeSixelPhotoQuantizeAndFilter(t *testing.T) {
+	// Create a rich >255-color gradient image to exercise the fast O(1) Floyd-Steinberg path
+	w, h := 240, 120
+	src := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			src.SetRGBA(x, y, color.RGBA{
+				R: uint8((x * 255) / w),
+				G: uint8((y * 255) / h),
+				B: uint8(((x + y) * 255) / (w + h)),
+				A: 255,
+			})
+		}
+	}
+
+	seq := encodeSixelTransparent(src)
+	if !strings.HasPrefix(seq, "\x1bP0;1") {
+		t.Fatalf("expected valid Sixel sequence, got %q", seq[:min(16, len(seq))])
+	}
+	decoded, err := decodeSixelSpec(seq)
+	if err != nil || decoded == nil {
+		t.Fatalf("failed to decode quantized Sixel: %v", err)
+	}
+	// Bottom-right corner should be bright warm-white
+	br := decoded.RGBAAt(w-2, h-2)
+	if br.A != 255 || br.R < 200 || br.G < 200 {
+		t.Errorf("expected bright corner pixel after quantization, got %+v", br)
+	}
+
+	// Verify ApplyFilter (opacity + blur + brightness)
+	filtered := ApplyFilter(src, ImageFilter{Opacity: 0.5, Brightness: 0.8, Blur: 2}, "#FFFFFF")
+	fb := filtered.Bounds()
+	if fb.Dx() != w || fb.Dy() != h {
+		t.Fatalf("expected filtered bounds %dx%d, got %dx%d", w, h, fb.Dx(), fb.Dy())
+	}
+	// Top-left (0,0) was dark (0,0,0), blended 50% with #FFFFFF should be ~128
+	tl := color.RGBAModel.Convert(filtered.At(0, 0)).(color.RGBA)
+	if tl.R < 110 || tl.R > 145 {
+		t.Errorf("expected opacity-blended top-left R near 128, got %d", tl.R)
+	}
+}
+
+func BenchmarkEncodeSixelPhoto(b *testing.B) {
+	w, h := 800, 600
+	src := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			src.SetRGBA(x, y, color.RGBA{
+				R: uint8((x * 255) / w),
+				G: uint8((y * 255) / h),
+				B: uint8(((x ^ y) * 255) / max(w, h)),
+				A: 255,
+			})
+		}
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = encodeSixelTransparent(src)
+	}
+}

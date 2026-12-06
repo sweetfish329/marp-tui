@@ -8,7 +8,9 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	uv "github.com/charmbracelet/ultraviolet"
+	"github.com/sweetfish329/marp-tui/internal/config"
 	"github.com/sweetfish329/marp-tui/internal/image"
+	"github.com/sweetfish329/marp-tui/internal/renderer"
 )
 
 func TestModelLifecycleAndVimNavigation(t *testing.T) {
@@ -100,7 +102,7 @@ This file has no marp frontmatter.
 	if !strings.Contains(pickerView, "deck.md") || !strings.Contains(pickerView, "notes.md") {
 		t.Errorf("picker view should list both deck.md and notes.md")
 	}
-	if !strings.Contains(pickerView, "Marpフロントマターなし") {
+	if !strings.Contains(pickerView, "[no marp]") {
 		t.Errorf("picker view should mark notes.md as lacking Marp frontmatter")
 	}
 
@@ -123,7 +125,7 @@ This file has no marp frontmatter.
 	}
 	_, _ = mWarn.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	warnView := mWarn.View().Content
-	if !strings.Contains(warnView, "Marp用のフロントマター (marp: true) が見つかりません") {
+	if !strings.Contains(warnView, "MISSING MARP FRONTMATTER") {
 		t.Errorf("warning view should inform user that marp: true frontmatter is missing")
 	}
 
@@ -203,5 +205,111 @@ marp: true
 	seqStr, _ := rawMsg.Msg.(string)
 	if !strings.Contains(seqStr, "\x1bP0;1") {
 		t.Errorf("expected Sixel payload in overlay sequence")
+	}
+}
+
+func TestMouseWheelAndFragmentNavigation(t *testing.T) {
+	dir := t.TempDir()
+	slideFile := filepath.Join(dir, "frag.md")
+	content := "---\nmarp: true\n---\n# Slide 1\n\n* Step A\n* Step B\n\n---\n\n# Slide 2\n\nDone\n"
+	if err := os.WriteFile(slideFile, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := NewModel(Config{FilePath: slideFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wheel down advances fragment steps 0 -> 1 -> 2 -> next slide (index 1, step 0)
+	_, _ = m.Update(tea.MouseWheelMsg{Button: tea.MouseWheelDown})
+	if m.currentIndex != 0 || m.fragmentStep != 1 {
+		t.Fatalf("expected slide 0 step 1, got slide %d step %d", m.currentIndex, m.fragmentStep)
+	}
+	_, _ = m.Update(tea.MouseWheelMsg{Button: tea.MouseWheelDown})
+	if m.currentIndex != 0 || m.fragmentStep != 2 {
+		t.Fatalf("expected slide 0 step 2, got slide %d step %d", m.currentIndex, m.fragmentStep)
+	}
+	_, _ = m.Update(tea.MouseWheelMsg{Button: tea.MouseWheelDown})
+	if m.currentIndex != 1 || m.fragmentStep != 0 {
+		t.Fatalf("expected slide 1 step 0, got slide %d step %d", m.currentIndex, m.fragmentStep)
+	}
+
+	// Wheel up returns to previous slide at full fragment step (2), then decrements to 1
+	_, _ = m.Update(tea.MouseWheelMsg{Button: tea.MouseWheelUp})
+	if m.currentIndex != 0 || m.fragmentStep != 2 {
+		t.Fatalf("expected slide 0 step 2 on wheel up, got slide %d step %d", m.currentIndex, m.fragmentStep)
+	}
+	_, _ = m.Update(tea.MouseWheelMsg{Button: tea.MouseWheelUp})
+	if m.currentIndex != 0 || m.fragmentStep != 1 {
+		t.Fatalf("expected slide 0 step 1 on wheel up, got slide %d step %d", m.currentIndex, m.fragmentStep)
+	}
+}
+
+func TestConfigModalAndFontSelection(t *testing.T) {
+	t.Cleanup(func() {
+		_ = renderer.SetHeadingFontPath("")
+		renderer.SetHeadingImageEnabled(true)
+	})
+
+	dir := t.TempDir()
+	slideFile := filepath.Join(dir, "slides.md")
+	cfgFile := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(slideFile, []byte("---\nmarp: true\n---\n# Config Test\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := NewModel(Config{
+		FilePath:   slideFile,
+		ConfigPath: cfgFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	// Open config modal with 'c'
+	_, _ = m.Update(tea.KeyPressMsg{Code: 'c', Text: "c"})
+	if !m.configModal.open {
+		t.Fatalf("expected config modal to open on 'c'")
+	}
+
+	// Render modal view to ensure no panic and expected title
+	v := m.View()
+	if !strings.Contains(v.Content, "SETTINGS") {
+		t.Errorf("expected rendered view to include SETTINGS modal")
+	}
+
+	// Cycle theme (row 0: "" -> "default")
+	_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyRight})
+	if m.themeOverride != "default" || m.appConfig.Theme != "default" {
+		t.Fatalf("expected theme to cycle to 'default', got %q", m.themeOverride)
+	}
+
+	// Move down to Heading Font row (row 4) and open OS font picker
+	for range cfgRowHeadingFont {
+		_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	}
+	_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if !m.configModal.selectingFont {
+		t.Fatalf("expected font picker subview to open")
+	}
+	if len(m.configModal.fonts) == 0 || m.configModal.fonts[0].Path != "" {
+		t.Fatalf("expected first font option to be Auto (OS Default), got %+v", m.configModal.fonts)
+	}
+
+	// Select Auto (OS Default) and save config with 's'
+	_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.configModal.selectingFont {
+		t.Fatalf("expected font picker to close after Enter")
+	}
+	_, _ = m.Update(tea.KeyPressMsg{Code: 's', Text: "s"})
+
+	saved, err := config.LoadFrom(cfgFile)
+	if err != nil {
+		t.Fatalf("failed to load saved config: %v", err)
+	}
+	if saved.Theme != "default" {
+		t.Errorf("expected saved theme 'default', got %q", saved.Theme)
 	}
 }

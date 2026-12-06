@@ -1,0 +1,119 @@
+package ui
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/sweetfish329/marp-tui/internal/config"
+)
+
+func TestRenderTransitionFrames(t *testing.T) {
+	from := "\x1b[38;2;255;255;255m\x1b[48;2;40;60;90mSLIDE ONE\x1b[0m"
+	to := "\x1b[38;2;200;240;180m\x1b[48;2;30;30;30mSLIDE TWO\x1b[0m"
+
+	// Fade out half keeps fromFrame content with dimmed RGB values
+	fadeEarly := renderTransitionFrame(transitionState{
+		active: true, mode: config.TransitionFade, direction: 1, step: 1, totalSteps: 6,
+		fromFrame: from, toFrame: to,
+	}, 20, 5)
+	if !strings.Contains(fadeEarly, "SLIDE ONE") || strings.Contains(fadeEarly, "38;2;255;255;255") {
+		t.Fatalf("expected dimmed SLIDE ONE in early fade, got %q", fadeEarly)
+	}
+
+	// Fade in half shows toFrame content with dimmed RGB values
+	fadeLate := renderTransitionFrame(transitionState{
+		active: true, mode: config.TransitionFade, direction: 1, step: 4, totalSteps: 6,
+		fromFrame: from, toFrame: to,
+	}, 20, 5)
+	if !strings.Contains(fadeLate, "SLIDE TWO") || strings.Contains(fadeLate, "38;2;200;240;180") {
+		t.Fatalf("expected dimmed SLIDE TWO in late fade, got %q", fadeLate)
+	}
+
+	// Horizontal slide renders without panic and produces output
+	hSlide := renderTransitionFrame(transitionState{
+		active: true, mode: config.TransitionSlide, direction: 1, step: 3, totalSteps: 6,
+		fromFrame: from, toFrame: to,
+	}, 20, 5)
+	if strings.TrimSpace(hSlide) == "" {
+		t.Fatalf("expected non-empty horizontal slide frame")
+	}
+
+	// Vertical slide renders without panic and produces output
+	vSlide := renderTransitionFrame(transitionState{
+		active: true, mode: config.TransitionSlideVertical, direction: -1, step: 3, totalSteps: 6,
+		fromFrame: from, toFrame: to,
+	}, 20, 5)
+	if strings.TrimSpace(vSlide) == "" {
+		t.Fatalf("expected non-empty vertical slide frame")
+	}
+}
+
+func TestModelSlideTransitionLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	mdPath := filepath.Join(dir, "deck.md")
+	content := "---\nmarp: true\n---\n# Slide 1\n\n---\n# Slide 2\n"
+	if err := os.WriteFile(mdPath, []byte(content), 0644); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+
+	appCfg := config.DefaultConfig()
+	appCfg.Transition = config.TransitionSlide
+	appCfg.TransitionDurationMs = 500
+	appCfg.Protocol = "sixel"
+
+	cfgPath := filepath.Join(dir, "config.yaml")
+	m, err := NewModel(Config{
+		FilePath:   mdPath,
+		AppConfig:  appCfg,
+		ConfigPath: cfgPath,
+	})
+	if err != nil {
+		t.Fatalf("NewModel failed: %v", err)
+	}
+	defer m.closeWatcher()
+
+	// Set window size
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+
+	// Navigate to slide 2 -> transition should activate with pre-rendered target title
+	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyRight})
+	if cmd == nil {
+		t.Fatalf("expected transition tick command on slide change")
+	}
+	if !m.transition.active || m.currentIndex != 1 {
+		t.Fatalf("expected active transition to slide 1, got active=%v idx=%d", m.transition.active, m.currentIndex)
+	}
+	if !strings.Contains(m.transition.toFrame, "Slide 2") {
+		t.Fatalf("expected pre-rendered cell frame to include target title before animation starts")
+	}
+	if v := m.View().Content; v == "" {
+		t.Fatalf("expected non-empty view during transition")
+	}
+
+	// Advance ticks until completion
+	gen := m.transition.gen
+	total := m.transition.totalSteps
+	for i := 0; i < total; i++ {
+		m.Update(TransitionTickMsg{Gen: gen})
+	}
+	if m.transition.active {
+		t.Fatalf("expected transition to complete after %d ticks", total)
+	}
+
+	// Open settings modal and press Enter on Theme row -> should save instead of cycling Theme
+	m.Update(tea.KeyPressMsg{Code: 'c', Text: "c"})
+	if !m.configModal.open {
+		t.Fatalf("expected config modal to open")
+	}
+	beforeTheme := m.appConfig.Theme
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.appConfig.Theme != beforeTheme {
+		t.Fatalf("expected Enter in settings modal not to cycle theme, changed %q -> %q", beforeTheme, m.appConfig.Theme)
+	}
+	if _, err := os.Stat(cfgPath); err != nil {
+		t.Fatalf("expected Enter in settings modal to save config.yaml: %v", err)
+	}
+}

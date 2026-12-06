@@ -160,3 +160,46 @@ This slide demonstrates ` + "`<!-- _class: invert -->`" + ` and custom colors.
 		t.Errorf("expected inline code comment to be preserved in CleanContent, got: %q", slides[0].CleanContent)
 	}
 }
+
+func TestParseBgImageFiltersAndFragments(t *testing.T) {
+	doc := `---
+marp: true
+---
+![bg right:40% opacity:.4 brightness:1.2 blur:6px](hero.png)
+
+# Fragment Slide
+
+* First step
+* Second step
+
+- Static item
+`
+	p := NewMarpParser()
+	slides, err := p.Parse(doc)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	if len(slides) != 1 {
+		t.Fatalf("expected 1 slide, got %d", len(slides))
+	}
+	s := slides[0]
+	if len(s.BgImages) != 1 {
+		t.Fatalf("expected 1 bg image, got %d", len(s.BgImages))
+	}
+	bg := s.BgImages[0]
+	if bg.Position != BgPositionRight || bg.SplitPct != 40 {
+		t.Errorf("unexpected position/split: %+v", bg)
+	}
+	if bg.Opacity < 0.39 || bg.Opacity > 0.41 {
+		t.Errorf("expected opacity 0.4, got %v", bg.Opacity)
+	}
+	if bg.Brightness < 1.19 || bg.Brightness > 1.21 {
+		t.Errorf("expected brightness 1.2, got %v", bg.Brightness)
+	}
+	if bg.Blur < 5.9 || bg.Blur > 6.1 {
+		t.Errorf("expected blur 6, got %v", bg.Blur)
+	}
+	if s.FragmentCount != 2 {
+		t.Errorf("expected FragmentCount=2 (only '*' items), got %d", s.FragmentCount)
+	}
+}

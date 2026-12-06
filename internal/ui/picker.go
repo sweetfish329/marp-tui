@@ -148,19 +148,19 @@ func RenderFilePicker(dir string, entries []PickerEntry, selectedIdx int, width,
 		Width(innerW).
 		Align(lipgloss.Center)
 
-	header := headerStyle.Render("📂  Marp TUI - Markdown File Selector")
+	header := headerStyle.Render("FILES")
 
 	dirDisplay := absDir
-	if len(dirDisplay) > innerW-6 {
-		dirDisplay = "..." + dirDisplay[len(dirDisplay)-(innerW-9):]
+	if len(dirDisplay) > innerW-18 {
+		dirDisplay = "..." + dirDisplay[len(dirDisplay)-(innerW-21):]
 	}
 	mdCount := CountDirectMarkdownFiles(entries)
 
 	subHeader := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#90A4AE")).
+		Foreground(lipgloss.Color("#8B95A5")).
 		Background(lipgloss.Color(modalBg)).
 		Width(innerW).
-		Render(fmt.Sprintf(" 📁 %s  (直下のMarkdown: %d件)", dirDisplay, mdCount))
+		Render(fmt.Sprintf(" %s  (%d markdown)", dirDisplay, mdCount))
 
 	divider := lipgloss.NewStyle().
 		Foreground(lipgloss.Color("#2E3440")).
@@ -171,11 +171,11 @@ func RenderFilePicker(dir string, entries []PickerEntry, selectedIdx int, width,
 	var bodyLines []string
 	if errMsg != "" {
 		errLine := lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#FF5252")).
+			Foreground(lipgloss.Color("#FF6B6B")).
 			Background(lipgloss.Color(modalBg)).
 			Bold(true).
 			Width(innerW).
-			Render(" ⚠ " + errMsg)
+			Render(" error: " + errMsg)
 		bodyLines = append(bodyLines, errLine)
 	}
 
@@ -183,9 +183,8 @@ func RenderFilePicker(dir string, entries []PickerEntry, selectedIdx int, width,
 		emptyNotice := lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#FFD54F")).
 			Background(lipgloss.Color(modalBg)).
-			Bold(true).
 			Width(innerW).
-			Render(" ⚠ このディレクトリ直下に Markdown (.md) ファイルはありません")
+			Render(" No markdown (.md) files in this directory")
 		bodyLines = append(bodyLines, emptyNotice)
 	}
 
@@ -196,10 +195,10 @@ func RenderFilePicker(dir string, entries []PickerEntry, selectedIdx int, width,
 
 	if len(entries) == 0 {
 		noEntries := lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#78909C")).
+			Foreground(lipgloss.Color("#6C7689")).
 			Background(lipgloss.Color(modalBg)).
 			Width(innerW).
-			Render("   (表示できるファイルやサブディレクトリがありません — Backspace で親フォルダへ移動できます)")
+			Render("   Empty directory (press Backspace for parent)")
 		bodyLines = append(bodyLines, noEntries)
 	} else {
 		start := 0
@@ -214,24 +213,24 @@ func RenderFilePicker(dir string, entries []PickerEntry, selectedIdx int, width,
 
 			cursor := "   "
 			if isSelected {
-				cursor = " ❯ "
+				cursor = " > "
 			}
 
 			var lineText string
 			if e.IsDir {
-				lineText = fmt.Sprintf("%s📁 %-26s [ディレクトリ]", cursor, truncateStr(e.Name+"/", 26))
+				lineText = fmt.Sprintf("%s%-28s [dir]", cursor, truncateUI(e.Name+"/", 28))
 			} else if e.HasMarp {
 				titlePart := ""
 				if e.Title != "" {
 					titlePart = " · " + e.Title
 				}
-				lineText = fmt.Sprintf("%s📄 %-24s [✓ Marp · %d slides]%s", cursor, truncateStr(e.Name, 24), e.SlideCount, titlePart)
+				lineText = fmt.Sprintf("%s%-28s [marp · %dp]%s", cursor, truncateUI(e.Name, 28), e.SlideCount, titlePart)
 			} else {
-				lineText = fmt.Sprintf("%s📄 %-24s [⚠ Marpフロントマターなし]", cursor, truncateStr(e.Name, 24))
+				lineText = fmt.Sprintf("%s%-28s [no marp]", cursor, truncateUI(e.Name, 28))
 			}
 
 			if lipgloss.Width(lineText) > innerW {
-				lineText = truncateStr(lineText, innerW-1)
+				lineText = truncateUI(lineText, innerW-1)
 			}
 
 			rowStyle := lipgloss.NewStyle().
@@ -265,11 +264,11 @@ func RenderFilePicker(dir string, entries []PickerEntry, selectedIdx int, width,
 	}
 
 	footerHelp := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#90A4AE")).
+		Foreground(lipgloss.Color("#8B95A5")).
 		Background(lipgloss.Color("#1F2430")).
 		Width(innerW).
 		Align(lipgloss.Center).
-		Render("↑/↓: 選択  Enter: 開く  Backspace: 親ディレクトリ  r: 更新  q: 終了")
+		Render("↑/↓ move  enter open  backspace parent  c settings  r refresh  q quit")
 
 	content := strings.Join([]string{
 		header,
@@ -317,11 +316,11 @@ func RenderFrontmatterWarning(filePath string, hasFrontmatter bool, width, heigh
 		Background(lipgloss.Color(warnColor)).
 		Width(innerW).
 		Align(lipgloss.Center).
-		Render("⚠️  Marp用のフロントマター (marp: true) が見つかりません")
+		Render("MISSING MARP FRONTMATTER")
 
-	reason := "この Markdown ファイルには YAML フロントマターが設定されていません。"
+	reason := "This Markdown file does not contain YAML frontmatter."
 	if hasFrontmatter {
-		reason = "YAML フロントマター内に `marp: true` が設定されていません。"
+		reason = "YAML frontmatter does not include `marp: true`."
 	}
 
 	lineStyle := lipgloss.NewStyle().
@@ -330,7 +329,7 @@ func RenderFrontmatterWarning(filePath string, hasFrontmatter bool, width, heigh
 		Width(innerW)
 
 	mutedStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#90A4AE")).
+		Foreground(lipgloss.Color("#8B95A5")).
 		Background(lipgloss.Color(modalBg)).
 		Width(innerW)
 
@@ -348,18 +347,18 @@ func RenderFrontmatterWarning(filePath string, hasFrontmatter bool, width, heigh
 	lines := []string{
 		header,
 		lineStyle.Render(""),
-		lineStyle.Bold(true).Render(fmt.Sprintf(" 対象ファイル: %s", filePath)),
+		lineStyle.Bold(true).Render(fmt.Sprintf(" File: %s", filePath)),
 		mutedStyle.Render(" " + reason),
 		lineStyle.Render(""),
-		mutedStyle.Render(" Marp スライドとして認識させるには、ファイル先頭に以下を追加してください:"),
+		mutedStyle.Render(" Add the following frontmatter to enable Marp mode:"),
 		codeStyle.Render("   ---"),
 		codeStyle.Render("   marp: true"),
 		codeStyle.Render("   theme: default"),
 		codeStyle.Render("   ---"),
 		lineStyle.Render(""),
-		actionStyle.Render(" [Enter / Space]  このままスライドとして表示する"),
-		actionStyle.Render(" [b]              Markdown ファイル選択画面を開く"),
-		actionStyle.Render(" [q / Esc]        終了する"),
+		actionStyle.Render(" [enter / space]  Open anyway"),
+		actionStyle.Render(" [b]              Browse markdown files"),
+		actionStyle.Render(" [q / esc]        Quit"),
 	}
 
 	content := strings.Join(lines, "\n")
@@ -386,26 +385,4 @@ func renderOnStage(width, height int, modal string) string {
 	}
 	bg := strings.Join(bgLines, "\n")
 	return overlayCenter(width, height, bg, modal)
-}
-
-func truncateStr(s string, maxLen int) string {
-	if maxLen <= 3 {
-		return s
-	}
-	if lipgloss.Width(s) <= maxLen {
-		return s
-	}
-	runes := []rune(s)
-	var sb strings.Builder
-	w := 0
-	for _, r := range runes {
-		rw := lipgloss.Width(string(r))
-		if w+rw > maxLen-3 {
-			break
-		}
-		sb.WriteRune(r)
-		w += rw
-	}
-	sb.WriteString("...")
-	return sb.String()
 }

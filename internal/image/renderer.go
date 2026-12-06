@@ -10,6 +10,7 @@ import (
 	_ "image/jpeg"
 	"image/png"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,6 +18,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
+	"github.com/charmbracelet/x/ansi/iterm2"
+	"github.com/charmbracelet/x/ansi/kitty"
 	"golang.org/x/image/draw"
 )
 
@@ -28,6 +32,11 @@ const (
 	ProtocolKitty     Protocol = "kitty"
 	ProtocolITerm2    Protocol = "iterm2"
 	ProtocolSixel     Protocol = "sixel"
+
+	defaultCellPxW = 10
+	defaultCellPxH = 20
+	maxPixelWidth  = 3840
+	maxPixelHeight = 2160
 )
 
 // IsInsideMultiplexer reports whether the terminal is running inside a terminal multiplexer
@@ -91,14 +100,13 @@ type ImageRenderer struct {
 	client   *http.Client
 }
 
-// NewImageRenderer creates a new ImageRenderer using automatic terminal protocol detection.
-func NewImageRenderer(baseDir string) *ImageRenderer {
+func newImageRenderer(baseDir string, proto Protocol, autoMode bool) *ImageRenderer {
 	return &ImageRenderer{
 		baseDir:  baseDir,
-		protocol: DetectProtocol(),
-		autoMode: true,
-		cellPxW:  10,
-		cellPxH:  20,
+		protocol: proto,
+		autoMode: autoMode,
+		cellPxW:  defaultCellPxW,
+		cellPxH:  defaultCellPxH,
 		cache:    make(map[string]string),
 		imgCache: make(map[string]image.Image),
 		client: &http.Client{
@@ -107,20 +115,36 @@ func NewImageRenderer(baseDir string) *ImageRenderer {
 	}
 }
 
+// NewImageRenderer creates a new ImageRenderer using automatic terminal protocol detection.
+func NewImageRenderer(baseDir string) *ImageRenderer {
+	return newImageRenderer(baseDir, DetectProtocol(), true)
+}
+
 // NewImageRendererWithProtocol creates an ImageRenderer pinned to a specific protocol.
 func NewImageRendererWithProtocol(baseDir string, proto Protocol) *ImageRenderer {
-	return &ImageRenderer{
-		baseDir:  baseDir,
-		protocol: proto,
-		autoMode: false,
-		cellPxW:  10,
-		cellPxH:  20,
-		cache:    make(map[string]string),
-		imgCache: make(map[string]image.Image),
-		client: &http.Client{
-			Timeout: 5 * time.Second,
-		},
+	return newImageRenderer(baseDir, proto, false)
+}
+
+// CloneHalfBlock returns a lightweight HalfBlock-mode copy that reuses decoded images
+// from r's image cache for fast cell-only rendering (e.g., slide transitions).
+func (r *ImageRenderer) CloneHalfBlock() *ImageRenderer {
+	if r == nil {
+		return nil
 	}
+	r.mu.RLock()
+	baseDir := r.baseDir
+	cellW, cellH := r.cellPxW, r.cellPxH
+	imgCopy := make(map[string]image.Image, len(r.imgCache))
+	for k, v := range r.imgCache {
+		imgCopy[k] = v
+	}
+	r.mu.RUnlock()
+
+	clone := newImageRenderer(baseDir, ProtocolHalfBlock, false)
+	clone.cellPxW = cellW
+	clone.cellPxH = cellH
+	clone.imgCache = imgCopy
+	return clone
 }
 
 // UpgradeAutoProtocol upgrades the protocol when a terminal capability query confirms support.
@@ -133,6 +157,36 @@ func (r *ImageRenderer) UpgradeAutoProtocol(proto Protocol) bool {
 	r.protocol = proto
 	r.cache = make(map[string]string)
 	return true
+}
+
+// SetProtocolMode updates the rendering protocol mode at runtime ("auto", "sixel", "kitty", "iterm2", "halfblock").
+// Returns true if the effective protocol changed and caches were invalidated.
+func (r *ImageRenderer) SetProtocolMode(mode string) bool {
+	var nextProto Protocol
+	var nextAuto bool
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case string(ProtocolSixel):
+		nextProto = ProtocolSixel
+	case string(ProtocolKitty):
+		nextProto = ProtocolKitty
+	case string(ProtocolITerm2):
+		nextProto = ProtocolITerm2
+	case string(ProtocolHalfBlock):
+		nextProto = ProtocolHalfBlock
+	default:
+		nextProto = DetectProtocol()
+		nextAuto = true
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	changed := r.protocol != nextProto || r.autoMode != nextAuto
+	r.protocol = nextProto
+	r.autoMode = nextAuto
+	if changed {
+		r.cache = make(map[string]string)
+	}
+	return changed
 }
 
 // GetProtocol returns the current rendering protocol.
@@ -171,21 +225,78 @@ func (r *ImageRenderer) GetCellSize() (int, int) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.cellPxW <= 0 || r.cellPxH <= 0 {
-		return 10, 20
+		return defaultCellPxW, defaultCellPxH
 	}
 	return r.cellPxW, r.cellPxH
+}
+
+// ImageFilter configures optional Marp image filters (opacity, brightness, blur).
+// Zero values for Opacity and Brightness are treated as identity (1.0).
+type ImageFilter struct {
+	Opacity    float64
+	Brightness float64
+	Blur       float64
+}
+
+func (f ImageFilter) normalized() ImageFilter {
+	out := f
+	if out.Opacity <= 0 {
+		out.Opacity = 1.0
+	} else if out.Opacity > 1.0 {
+		out.Opacity = 1.0
+	}
+	if out.Brightness <= 0 {
+		out.Brightness = 1.0
+	} else if out.Brightness > 3.0 {
+		out.Brightness = 3.0
+	}
+	if out.Blur < 0 {
+		out.Blur = 0
+	} else if out.Blur > 20.0 {
+		out.Blur = 20.0
+	}
+	return out
+}
+
+// HasFilter reports whether any visual filter effect is active.
+func (f ImageFilter) HasFilter() bool {
+	n := f.normalized()
+	return n.Blur > 0.01 || n.Opacity < 0.999 || math.Abs(n.Brightness-1.0) > 0.001
+}
+
+// CacheKey returns a stable key segment representing the filter parameters.
+func (f ImageFilter) CacheKey() string {
+	if !f.HasFilter() {
+		return ""
+	}
+	n := f.normalized()
+	return fmt.Sprintf(":f(o=%.2f,b=%.2f,r=%.1f)", n.Opacity, n.Brightness, n.Blur)
+}
+
+// ClearCache invalidates both decoded source images and rendered terminal sequences,
+// allowing modified local image files to be picked up on live reload.
+func (r *ImageRenderer) ClearCache() {
+	r.mu.Lock()
+	r.cache = make(map[string]string)
+	r.imgCache = make(map[string]image.Image)
+	r.mu.Unlock()
 }
 
 // Render renders an image to fit within width and height cells.
 // bgColor is used for alpha blending in HalfBlock mode.
 func (r *ImageRenderer) Render(imgURL string, maxCellsW, maxCellsH int, bgHex string) (string, error) {
+	return r.RenderWithFilter(imgURL, maxCellsW, maxCellsH, bgHex, ImageFilter{})
+}
+
+// RenderWithFilter renders an image to fit within width and height cells with optional Marp filters.
+func (r *ImageRenderer) RenderWithFilter(imgURL string, maxCellsW, maxCellsH int, bgHex string, filter ImageFilter) (string, error) {
 	if maxCellsW <= 0 || maxCellsH <= 0 {
 		return "", nil
 	}
 
 	r.mu.RLock()
 	proto := r.protocol
-	cacheKey := fmt.Sprintf("%s:%d:%d:%s:%s", imgURL, maxCellsW, maxCellsH, bgHex, proto)
+	cacheKey := fmt.Sprintf("%s:%d:%d:%s:%s%s", imgURL, maxCellsW, maxCellsH, bgHex, proto, filter.CacheKey())
 	if cached, ok := r.cache[cacheKey]; ok {
 		r.mu.RUnlock()
 		return cached, nil
@@ -199,6 +310,10 @@ func (r *ImageRenderer) Render(imgURL string, maxCellsW, maxCellsH int, bgHex st
 		return placeholder, err
 	}
 
+	if filter.HasFilter() {
+		img = ApplyFilter(img, filter, bgHex)
+	}
+
 	rendered := r.renderByProtocol(img, maxCellsW, maxCellsH, bgHex, proto)
 
 	r.mu.Lock()
@@ -206,6 +321,75 @@ func (r *ImageRenderer) Render(imgURL string, maxCellsW, maxCellsH int, bgHex st
 	r.mu.Unlock()
 
 	return rendered, nil
+}
+
+// fitImageCells calculates the exact terminal cell dimensions (usedW, usedH) that fit
+// an image of size (srcW, srcH) inside (maxCellsW, maxCellsH) while preserving its aspect ratio.
+func (r *ImageRenderer) fitImageCells(srcW, srcH, maxCellsW, maxCellsH int, proto Protocol) (int, int) {
+	if srcW <= 0 || srcH <= 0 || maxCellsW <= 0 || maxCellsH <= 0 {
+		return max(1, maxCellsW), max(1, maxCellsH)
+	}
+
+	if proto == ProtocolHalfBlock {
+		// Half-block renders 1x2 virtual pixels per terminal cell.
+		scale := min(float64(maxCellsW)/float64(srcW), float64(maxCellsH*2)/float64(srcH))
+		newW := max(1, int(float64(srcW)*scale))
+		newH := max(1, int(float64(srcH)*scale))
+		if newH%2 != 0 {
+			newH++
+		}
+		usedW := min(maxCellsW, newW)
+		usedH := min(maxCellsH, max(1, newH/2))
+		return usedW, usedH
+	}
+
+	cellPxW, cellPxH := r.GetCellSize()
+	maxPxW := maxCellsW * cellPxW
+	maxPxH := maxCellsH * cellPxH
+	scale := min(float64(maxPxW)/float64(srcW), float64(maxPxH)/float64(srcH))
+	if scale > 1.0 {
+		scale = 1.0 // avoid blurry upscaling beyond native image resolution
+	}
+	drawW := max(1.0, float64(srcW)*scale)
+	drawH := max(1.0, float64(srcH)*scale)
+	usedW := min(maxCellsW, max(1, int(math.Ceil(drawW/float64(cellPxW)))))
+	usedH := min(maxCellsH, max(1, int(math.Ceil(drawH/float64(cellPxH)))))
+	return usedW, usedH
+}
+
+// RenderFitted renders an image preserving its aspect ratio inside maxCellsW x maxCellsH,
+// returning the rendered escape sequence along with the exact occupied cell width and height.
+func (r *ImageRenderer) RenderFitted(imgURL string, maxCellsW, maxCellsH int, bgHex string) (string, int, int, error) {
+	if maxCellsW <= 0 || maxCellsH <= 0 {
+		return "", 0, 0, nil
+	}
+
+	img, err := r.loadImage(imgURL)
+	if err != nil {
+		placeholder := r.renderPlaceholder(imgURL, maxCellsW, maxCellsH, err.Error())
+		return placeholder, maxCellsW, maxCellsH, err
+	}
+
+	proto := r.GetProtocol()
+	bounds := img.Bounds()
+	usedW, usedH := r.fitImageCells(bounds.Dx(), bounds.Dy(), maxCellsW, maxCellsH, proto)
+
+	cellPxW, cellPxH := r.GetCellSize()
+	cacheKey := fmt.Sprintf("fit:%s:%d:%d:%d:%d:%s:%s", imgURL, usedW, usedH, cellPxW, cellPxH, bgHex, proto)
+	r.mu.RLock()
+	if cached, ok := r.cache[cacheKey]; ok {
+		r.mu.RUnlock()
+		return cached, usedW, usedH, nil
+	}
+	r.mu.RUnlock()
+
+	rendered := r.renderByProtocol(img, usedW, usedH, bgHex, proto)
+
+	r.mu.Lock()
+	r.cache[cacheKey] = rendered
+	r.mu.Unlock()
+
+	return rendered, usedW, usedH, nil
 }
 
 // RenderImage renders an in-memory image.Image to fit within width and height cells.
@@ -234,13 +418,18 @@ func (r *ImageRenderer) renderByProtocol(img image.Image, maxCellsW, maxCellsH i
 
 // RenderCover renders an image cropped to completely fill the target area (Cover mode).
 func (r *ImageRenderer) RenderCover(imgURL string, targetCellsW, targetCellsH int, bgHex string) (string, error) {
+	return r.RenderCoverWithFilter(imgURL, targetCellsW, targetCellsH, bgHex, ImageFilter{})
+}
+
+// RenderCoverWithFilter renders an image in Cover mode with optional Marp filters applied.
+func (r *ImageRenderer) RenderCoverWithFilter(imgURL string, targetCellsW, targetCellsH int, bgHex string, filter ImageFilter) (string, error) {
 	if targetCellsW <= 0 || targetCellsH <= 0 {
 		return "", nil
 	}
 
 	r.mu.RLock()
 	proto := r.protocol
-	cacheKey := fmt.Sprintf("cover:%s:%d:%d:%s:%s", imgURL, targetCellsW, targetCellsH, bgHex, proto)
+	cacheKey := fmt.Sprintf("cover:%s:%d:%d:%s:%s%s", imgURL, targetCellsW, targetCellsH, bgHex, proto, filter.CacheKey())
 	if cached, ok := r.cache[cacheKey]; ok {
 		r.mu.RUnlock()
 		return cached, nil
@@ -257,9 +446,25 @@ func (r *ImageRenderer) RenderCover(imgURL string, targetCellsW, targetCellsH in
 	switch proto {
 	case ProtocolKitty, ProtocolITerm2, ProtocolSixel:
 		cellW, cellH := r.GetCellSize()
-		cropped := cropToAspect(img, targetCellsW*cellW, targetCellsH*cellH)
+		targetW := min(maxPixelWidth, max(1, targetCellsW*cellW))
+		targetH := min(maxPixelHeight, max(1, targetCellsH*cellH))
+		cropped := cropToAspect(img, targetW, targetH)
+		// Scale to exact target pixel dimensions so low-res cover images (e.g. ![bg right:40%])
+		// fill the entire split pane cleanly without shrinking into a small corner under Sixel.
+		cb := cropped.Bounds()
+		if cb.Dx() != targetW || cb.Dy() != targetH {
+			filled := image.NewRGBA(image.Rect(0, 0, targetW, targetH))
+			draw.CatmullRom.Scale(filled, filled.Bounds(), cropped, cb, draw.Src, nil)
+			cropped = filled
+		}
+		if filter.HasFilter() {
+			cropped = ApplyFilter(cropped, filter, bgHex)
+		}
 		rendered = r.renderByProtocol(cropped, targetCellsW, targetCellsH, bgHex, proto)
 	default:
+		if filter.HasFilter() {
+			img = ApplyFilter(img, filter, bgHex)
+		}
 		rendered = r.renderHalfBlockCover(img, targetCellsW, targetCellsH, bgHex)
 	}
 
@@ -307,15 +512,20 @@ func (r *ImageRenderer) renderHalfBlockCover(img image.Image, targetCellsW, targ
 	cropX := (newW - targetW) / 2
 	cropY := (newH - targetH) / 2
 
+	return encodeHalfBlock(scaled, cropX, cropY, targetW, targetH, bgCol)
+}
+
+func encodeHalfBlock(img *image.RGBA, cropX, cropY, targetW, targetH int, bgCol color.RGBA) string {
 	var sb strings.Builder
 	for y := 0; y < targetH; y += 2 {
 		for x := 0; x < targetW; x++ {
-			cTop := scaled.At(cropX+x, cropY+y)
-			cBottom := scaled.At(cropX+x, cropY+y+1)
+			cTop := img.At(cropX+x, cropY+y)
+			cBottom := img.At(cropX+x, cropY+y+1)
 
 			topR, topG, topB := blendAlpha(cTop, bgCol)
 			botR, botG, botB := blendAlpha(cBottom, bgCol)
 
+			// ▀ has foreground for top half, background for bottom half
 			sb.WriteString(fmt.Sprintf("\x1b[38;2;%d;%d;%dm\x1b[48;2;%d;%d;%dm▀", topR, topG, topB, botR, botG, botB))
 		}
 		sb.WriteString("\x1b[0m")
@@ -419,26 +629,7 @@ func (r *ImageRenderer) renderHalfBlock(img image.Image, maxCellsW, maxCellsH in
 	dst := image.NewRGBA(image.Rect(0, 0, newW, newH))
 	draw.CatmullRom.Scale(dst, dst.Bounds(), img, bounds, draw.Over, nil)
 
-	var sb strings.Builder
-	for y := 0; y < newH; y += 2 {
-		for x := 0; x < newW; x++ {
-			cTop := dst.At(x, y)
-			cBottom := dst.At(x, y+1)
-
-			topR, topG, topB := blendAlpha(cTop, bgCol)
-			botR, botG, botB := blendAlpha(cBottom, bgCol)
-
-			// ▀ has foreground for top half, background for bottom half
-			sb.WriteString(fmt.Sprintf("\x1b[38;2;%d;%d;%dm\x1b[48;2;%d;%d;%dm▀", topR, topG, topB, botR, botG, botB))
-		}
-		sb.WriteString("\x1b[0m")
-		if y+2 < newH {
-			sb.WriteString("\n")
-		}
-	}
-	sb.WriteString("\x1b[0m")
-
-	return sb.String()
+	return encodeHalfBlock(dst, 0, 0, newW, newH, bgCol)
 }
 
 func cropToAspect(img image.Image, targetW, targetH int) image.Image {
@@ -483,50 +674,47 @@ func (r *ImageRenderer) scaleDownIfNeeded(img image.Image, maxW, maxH int) image
 	return dst
 }
 
-func (r *ImageRenderer) renderKitty(img image.Image, maxCellsW, maxCellsH int) string {
+func (r *ImageRenderer) prepareOverlayImage(img image.Image, maxCellsW, maxCellsH int) image.Image {
 	cellPxW, cellPxH := r.GetCellSize()
 	// Downscale oversized photos while keeping 1:1 vector heading images untouched
-	prepared := r.scaleDownIfNeeded(img, min(1920, maxCellsW*cellPxW*2), min(1080, maxCellsH*cellPxH*2))
+	return r.scaleDownIfNeeded(img, min(maxPixelWidth, maxCellsW*cellPxW*2), min(maxPixelHeight, maxCellsH*cellPxH*2))
+}
 
+func (r *ImageRenderer) renderKitty(img image.Image, maxCellsW, maxCellsH int) string {
+	prepared := r.prepareOverlayImage(img, maxCellsW, maxCellsH)
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, prepared); err != nil {
+	err := kitty.EncodeGraphics(&buf, prepared, &kitty.Options{
+		Action:          kitty.TransmitAndPut,
+		Transmission:    kitty.Direct,
+		Quiet:           2,
+		DoNotMoveCursor: true,
+		Format:          kitty.PNG,
+		Columns:         maxCellsW,
+		Rows:            maxCellsH,
+		Chunk:           true,
+	})
+	if err != nil {
 		return r.renderHalfBlock(img, maxCellsW, maxCellsH, "#000000")
 	}
-
-	encoded := base64.StdEncoding.EncodeToString(buf.Bytes())
-	// Chunk into 4096-byte slices according to Kitty protocol.
-	// q=2 suppresses terminal OK/error replies so Bubble Tea's input reader stays clean;
-	// C=1 keeps the cursor stationary.
-	var sb strings.Builder
-	const chunkSize = 4096
-	total := len(encoded)
-	for i := 0; i < total; i += chunkSize {
-		end := i + chunkSize
-		m := 1
-		if end >= total {
-			end = total
-			m = 0
-		}
-		chunk := encoded[i:end]
-		if i == 0 {
-			sb.WriteString(fmt.Sprintf("\x1b_Ga=T,q=2,C=1,f=100,c=%d,r=%d,m=%d;%s\x1b\\", maxCellsW, maxCellsH, m, chunk))
-		} else {
-			sb.WriteString(fmt.Sprintf("\x1b_Gq=2,m=%d;%s\x1b\\", m, chunk))
-		}
-	}
-	return sb.String()
+	return buf.String()
 }
 
 func (r *ImageRenderer) renderITerm2(img image.Image, maxCellsW, maxCellsH int) string {
-	cellPxW, cellPxH := r.GetCellSize()
-	prepared := r.scaleDownIfNeeded(img, min(1920, maxCellsW*cellPxW*2), min(1080, maxCellsH*cellPxH*2))
-
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, prepared); err != nil {
+	prepared := r.prepareOverlayImage(img, maxCellsW, maxCellsH)
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, prepared); err != nil {
 		return r.renderHalfBlock(img, maxCellsW, maxCellsH, "#000000")
 	}
-	encoded := base64.StdEncoding.EncodeToString(buf.Bytes())
-	return fmt.Sprintf("\x1b]1337;File=inline=1;width=%d;height=%d;preserveAspectRatio=1;doNotMoveCursor=1:%s\a", maxCellsW, maxCellsH, encoded)
+	encoded := make([]byte, base64.StdEncoding.EncodedLen(pngBuf.Len()))
+	base64.StdEncoding.Encode(encoded, pngBuf.Bytes())
+
+	return ansi.ITerm2(iterm2.File{
+		Inline:          true,
+		Width:           iterm2.Cells(maxCellsW),
+		Height:          iterm2.Cells(maxCellsH),
+		DoNotMoveCursor: true,
+		Content:         encoded,
+	})
 }
 
 func (r *ImageRenderer) renderSixel(img image.Image, maxCellsW, maxCellsH int, bgHex string) string {
@@ -538,8 +726,11 @@ func (r *ImageRenderer) renderSixel(img image.Image, maxCellsW, maxCellsH int, b
 	}
 
 	cellPxW, cellPxH := r.GetCellSize()
-	targetW := min(1600, maxCellsW*cellPxW)
-	targetH := min(960, maxCellsH*cellPxH)
+	targetW := min(maxPixelWidth, maxCellsW*cellPxW)
+	rawTargetH := min(maxPixelHeight, maxCellsH*cellPxH)
+	// Clamp Sixel height to the largest multiple of 6 that fits within maxCellsH rows
+	// so 6px band padding never overflows into the next row (e.g. heading underline or slide border).
+	targetH := max(6, (rawTargetH/6)*6)
 
 	scale := min(float64(targetW)/float64(srcW), float64(targetH)/float64(srcH))
 	if scale > 1.0 {
@@ -547,7 +738,7 @@ func (r *ImageRenderer) renderSixel(img image.Image, maxCellsW, maxCellsH int, b
 	}
 
 	newW := max(1, int(float64(srcW)*scale))
-	newH := max(1, int(float64(srcH)*scale))
+	newH := min(targetH, max(1, int(float64(srcH)*scale)))
 
 	scaled := image.NewRGBA(image.Rect(0, 0, newW, newH))
 	if newW == srcW && newH == srcH {
@@ -556,11 +747,14 @@ func (r *ImageRenderer) renderSixel(img image.Image, maxCellsW, maxCellsH int, b
 		draw.CatmullRom.Scale(scaled, scaled.Bounds(), img, bounds, draw.Src, nil)
 	}
 
-	// Make height an exact multiple of 6 so Sixel bands align cleanly;
+	// Make height an exact multiple of 6 without exceeding targetH;
 	// any extra padding rows remain transparent (Alpha=0) so no extra strip is drawn.
 	paddedH := newH
 	if rem := paddedH % 6; rem != 0 {
 		paddedH += (6 - rem)
+	}
+	if paddedH > targetH {
+		paddedH = targetH
 	}
 
 	bgCol := parseHex(bgHex)
@@ -645,4 +839,133 @@ func blendAlpha(src color.Color, bg color.RGBA) (uint8, uint8, uint8) {
 	outG := min(255.0, float64(g)/257.0+float64(bg.G)*invAlpha)
 	outB := min(255.0, float64(b)/257.0+float64(bg.B)*invAlpha)
 	return uint8(outR + 0.5), uint8(outG + 0.5), uint8(outB + 0.5)
+}
+
+// ApplyFilter applies blur, brightness, and opacity blending against bgHex to an image.
+func ApplyFilter(src image.Image, filter ImageFilter, bgHex string) image.Image {
+	if src == nil || !filter.HasFilter() {
+		return src
+	}
+	f := filter.normalized()
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return src
+	}
+
+	rgba := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.Draw(rgba, rgba.Bounds(), src, b.Min, draw.Src)
+
+	if radius := int(math.Round(f.Blur)); radius > 0 {
+		rgba = boxBlurRGBA(rgba, radius)
+	}
+
+	bgCol := parseHex(bgHex)
+	hasBright := math.Abs(f.Brightness-1.0) > 0.001
+	hasOpacity := f.Opacity < 0.999
+	if hasBright || hasOpacity {
+		invOp := 1.0 - f.Opacity
+		bgR, bgG, bgB := float64(bgCol.R), float64(bgCol.G), float64(bgCol.B)
+		pix := rgba.Pix
+		for i := 0; i < len(pix); i += 4 {
+			if pix[i+3] == 0 {
+				continue
+			}
+			r := float64(pix[i])
+			g := float64(pix[i+1])
+			bl := float64(pix[i+2])
+			if hasBright {
+				r = min(255.0, r*f.Brightness)
+				g = min(255.0, g*f.Brightness)
+				bl = min(255.0, bl*f.Brightness)
+			}
+			if hasOpacity {
+				r = r*f.Opacity + bgR*invOp
+				g = g*f.Opacity + bgG*invOp
+				bl = bl*f.Opacity + bgB*invOp
+			}
+			pix[i] = uint8(min(255.0, max(0.0, r+0.5)))
+			pix[i+1] = uint8(min(255.0, max(0.0, g+0.5)))
+			pix[i+2] = uint8(min(255.0, max(0.0, bl+0.5)))
+		}
+	}
+
+	return rgba
+}
+
+// boxBlurRGBA performs a fast O(W*H) separable 2-pass box blur using sliding sums.
+func boxBlurRGBA(src *image.RGBA, radius int) *image.RGBA {
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	if radius <= 0 || w <= 1 || h <= 1 {
+		return src
+	}
+	if radius > 20 {
+		radius = 20
+	}
+
+	tmp := image.NewRGBA(image.Rect(0, 0, w, h))
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	win := radius*2 + 1
+
+	// Horizontal pass
+	for y := 0; y < h; y++ {
+		rowOff := y * src.Stride
+		var sumR, sumG, sumB, sumA int
+		for k := -radius; k <= radius; k++ {
+			sx := min(w-1, max(0, k))
+			off := rowOff + sx*4
+			sumR += int(src.Pix[off])
+			sumG += int(src.Pix[off+1])
+			sumB += int(src.Pix[off+2])
+			sumA += int(src.Pix[off+3])
+		}
+		for x := 0; x < w; x++ {
+			dstOff := y*tmp.Stride + x*4
+			tmp.Pix[dstOff] = uint8(sumR / win)
+			tmp.Pix[dstOff+1] = uint8(sumG / win)
+			tmp.Pix[dstOff+2] = uint8(sumB / win)
+			tmp.Pix[dstOff+3] = uint8(sumA / win)
+
+			remX := max(0, x-radius)
+			addX := min(w-1, x+radius+1)
+			remOff := rowOff + remX*4
+			addOff := rowOff + addX*4
+			sumR += int(src.Pix[addOff]) - int(src.Pix[remOff])
+			sumG += int(src.Pix[addOff+1]) - int(src.Pix[remOff+1])
+			sumB += int(src.Pix[addOff+2]) - int(src.Pix[remOff+2])
+			sumA += int(src.Pix[addOff+3]) - int(src.Pix[remOff+3])
+		}
+	}
+
+	// Vertical pass
+	for x := 0; x < w; x++ {
+		colOff := x * 4
+		var sumR, sumG, sumB, sumA int
+		for k := -radius; k <= radius; k++ {
+			sy := min(h-1, max(0, k))
+			off := sy*tmp.Stride + colOff
+			sumR += int(tmp.Pix[off])
+			sumG += int(tmp.Pix[off+1])
+			sumB += int(tmp.Pix[off+2])
+			sumA += int(tmp.Pix[off+3])
+		}
+		for y := 0; y < h; y++ {
+			dstOff := y*dst.Stride + colOff
+			dst.Pix[dstOff] = uint8(sumR / win)
+			dst.Pix[dstOff+1] = uint8(sumG / win)
+			dst.Pix[dstOff+2] = uint8(sumB / win)
+			dst.Pix[dstOff+3] = uint8(sumA / win)
+
+			remY := max(0, y-radius)
+			addY := min(h-1, y+radius+1)
+			remOff := remY*tmp.Stride + colOff
+			addOff := addY*tmp.Stride + colOff
+			sumR += int(tmp.Pix[addOff]) - int(tmp.Pix[remOff])
+			sumG += int(tmp.Pix[addOff+1]) - int(tmp.Pix[remOff+1])
+			sumB += int(tmp.Pix[addOff+2]) - int(tmp.Pix[remOff+2])
+			sumA += int(tmp.Pix[addOff+3]) - int(tmp.Pix[remOff+3])
+		}
+	}
+
+	return dst
 }

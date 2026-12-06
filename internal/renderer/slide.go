@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/rivo/uniseg"
 	"github.com/sweetfish329/marp-tui/internal/image"
 	"github.com/sweetfish329/marp-tui/internal/parser"
@@ -14,7 +15,8 @@ import (
 
 // SlideRenderer coordinates rendering a slide into the terminal window.
 type SlideRenderer struct {
-	imgRenderer *image.ImageRenderer
+	imgRenderer          *image.ImageRenderer
+	matchHeadingImageBox bool
 }
 
 // NewSlideRenderer creates a new SlideRenderer.
@@ -70,6 +72,26 @@ func (sr *SlideRenderer) RenderSlide(slide *parser.Slide, totalPages int, termW,
 // RenderSlideWithOverlays renders the cell-accurate slide stage and extracts any pixel-layer
 // graphic sequences (Sixel, Kitty, iTerm2) along with their exact terminal cell coordinates.
 func (sr *SlideRenderer) RenderSlideWithOverlays(slide *parser.Slide, totalPages int, termW, termH int, fullScreen bool, themeOverride string) (string, []GraphicOverlay) {
+	return sr.RenderSlideWithStep(slide, totalPages, termW, termH, fullScreen, themeOverride, -1)
+}
+
+// RenderSlideCellOnly renders the complete slide purely into terminal cells (crisp text headings
+// vertically padded to match vector heading image height, plus HalfBlock images) so transitions
+// animate cleanly without coarse block text or vertical layout shifts.
+func (sr *SlideRenderer) RenderSlideCellOnly(slide *parser.Slide, totalPages int, termW, termH int, fullScreen bool, themeOverride string, fragmentStep int) string {
+	if sr.imgRenderer != nil && sr.imgRenderer.IsOverlayProtocol() {
+		cellSR := NewSlideRenderer(sr.imgRenderer.CloneHalfBlock())
+		cellSR.matchHeadingImageBox = true
+		out, _ := cellSR.RenderSlideWithStep(slide, totalPages, termW, termH, fullScreen, themeOverride, fragmentStep)
+		return out
+	}
+	out, _ := sr.RenderSlideWithStep(slide, totalPages, termW, termH, fullScreen, themeOverride, fragmentStep)
+	return out
+}
+
+// RenderSlideWithStep renders a slide revealing up to fragmentStep fragmented list items
+// (negative values reveal all items).
+func (sr *SlideRenderer) RenderSlideWithStep(slide *parser.Slide, totalPages int, termW, termH int, fullScreen bool, themeOverride string, fragmentStep int) (string, []GraphicOverlay) {
 	if termW < 40 {
 		termW = 40
 	}
@@ -172,11 +194,16 @@ func (sr *SlideRenderer) RenderSlideWithOverlays(slide *parser.Slide, totalPages
 		}
 
 		// Render full-height split background image (rows 0 .. slideH-1) just like official Marp
+		imgFilter := image.ImageFilter{
+			Opacity:    splitImg.Opacity,
+			Brightness: splitImg.Brightness,
+			Blur:       splitImg.Blur,
+		}
 		var imgStr string
 		if splitImg.Fit {
-			imgStr, _ = sr.imgRenderer.Render(splitImg.URL, imgW, slideH, pal.Background)
+			imgStr, _ = sr.imgRenderer.RenderWithFilter(splitImg.URL, imgW, slideH, pal.Background, imgFilter)
 		} else {
-			imgStr, _ = sr.imgRenderer.RenderCover(splitImg.URL, imgW, slideH, pal.Background)
+			imgStr, _ = sr.imgRenderer.RenderCoverWithFilter(splitImg.URL, imgW, slideH, pal.Background, imgFilter)
 		}
 		imgLines := strings.Split(imgStr, "\n")
 
@@ -213,7 +240,7 @@ func (sr *SlideRenderer) RenderSlideWithOverlays(slide *parser.Slide, totalPages
 		contentEndRow := slideH - 2
 		contentH := max(1, contentEndRow-contentStartRow)
 
-		bodyLines := renderSlideBodyLines(pal, sr.imgRenderer, slide, textW, contentH, isLead)
+		bodyLines := renderSlideBodyLines(pal, sr.imgRenderer, slide, textW, contentH, isLead, fragmentStep, sr.matchHeadingImageBox)
 
 		startR := computeVerticalStart(len(bodyLines), contentH, isLead, isUncover, pal.CenterContent)
 		for i := 0; i < len(bodyLines) && (startR+i) < contentH; i++ {
@@ -282,7 +309,7 @@ func (sr *SlideRenderer) RenderSlideWithOverlays(slide *parser.Slide, totalPages
 		if textW < 20 {
 			textW = 20
 		}
-		bodyLines := renderSlideBodyLines(pal, sr.imgRenderer, slide, textW, contentH, isLead)
+		bodyLines := renderSlideBodyLines(pal, sr.imgRenderer, slide, textW, contentH, isLead, fragmentStep, sr.matchHeadingImageBox)
 
 		startR := computeVerticalStart(len(bodyLines), contentH, isLead, isUncover, pal.CenterContent)
 
@@ -502,30 +529,17 @@ func truncateText(s string, maxW int) string {
 		return s
 	}
 	if maxW <= 3 {
-		return s[:maxW]
+		return ansi.Truncate(s, maxW, "")
 	}
-	var sb strings.Builder
-	w := 0
-	gr := uniseg.NewGraphemes(s)
-	for gr.Next() {
-		cluster := gr.Str()
-		cw := lipgloss.Width(cluster)
-		if w+cw > maxW-3 {
-			break
-		}
-		sb.WriteString(cluster)
-		w += cw
-	}
-	sb.WriteString("...")
-	return sb.String()
+	return ansi.Truncate(s, maxW, "...")
 }
 
 // compositeSlideRow parses SGR sequences across a slide row, guaranteeing that:
-// 1. Any bare reset (\x1b[m or \x1b[0m) or default color restore (\x1b[39m / \x1b[49m) seamlessly falls back
-//    to the slide's background and foreground color instead of leaking terminal black.
-// 2. Custom backgrounds (code blocks, inline code badges, table cells, half-block images) are preserved intact.
-// 3. Themes with a 135deg diagonal background (like Marp Gaia) render an authentic diagonal two-tone split.
-// 4. Every row is padded to exact slideW visual width.
+//  1. Any bare reset (\x1b[m or \x1b[0m) or default color restore (\x1b[39m / \x1b[49m) seamlessly falls back
+//     to the slide's background and foreground color instead of leaking terminal black.
+//  2. Custom backgrounds (code blocks, inline code badges, table cells, half-block images) are preserved intact.
+//  3. Themes with a 135deg diagonal background (like Marp Gaia) render an authentic diagonal two-tone split.
+//  4. Every row is padded to exact slideW visual width.
 func compositeSlideRow(rawRow string, y, slideH, slideW int, bgMain, bgSurface color.RGBA, hasSurface bool, fgDefault color.RGBA) string {
 	mainBgSeq := fmt.Sprintf("\x1b[48;2;%d;%d;%dm", bgMain.R, bgMain.G, bgMain.B)
 	surfaceBgSeq := mainBgSeq
@@ -759,8 +773,11 @@ func applySGRParams(params string, curFg, curBg, curStyle *string) {
 	}
 }
 
-func renderSlideBodyLines(pal theme.Palette, imgR *image.ImageRenderer, slide *parser.Slide, textW, contentH int, isLead bool) []string {
+func renderSlideBodyLines(pal theme.Palette, imgR *image.ImageRenderer, slide *parser.Slide, textW, contentH int, isLead bool, fragmentStep int, matchHeadingImageBox bool) []string {
 	mdRenderer := NewMarkdownRenderer(pal, imgR, textW, isLead)
+	mdRenderer.SetHeight(contentH)
+	mdRenderer.SetFragmentStep(fragmentStep)
+	mdRenderer.SetMatchHeadingImageBox(matchHeadingImageBox)
 	bodyText := mdRenderer.RenderNode(slide.AST, slide.Source)
 	lines := strings.Split(bodyText, "\n")
 	if len(lines) <= contentH {

@@ -244,15 +244,6 @@ func (d *Directives) ApplyEntry(key, value string) {
 	}
 }
 
-// HasMarpFrontmatter checks whether the markdown content starts with a YAML frontmatter containing marp: true.
-func HasMarpFrontmatter(content string) bool {
-	dir, _, err := ParseFrontmatter(content)
-	if err != nil {
-		return false
-	}
-	return dir.Marp
-}
-
 // ParseFrontmatter parses the YAML frontmatter at the beginning of a document.
 func ParseFrontmatter(content string) (Directives, string, error) {
 	var dir Directives

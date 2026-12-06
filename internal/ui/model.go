@@ -4,12 +4,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
+	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	uv "github.com/charmbracelet/ultraviolet"
+	"github.com/sweetfish329/marp-tui/internal/config"
 	"github.com/sweetfish329/marp-tui/internal/image"
 	"github.com/sweetfish329/marp-tui/internal/parser"
 	"github.com/sweetfish329/marp-tui/internal/renderer"
@@ -36,6 +40,8 @@ const (
 	ModeFrontmatterWarning
 )
 
+const kittyClearAllSeq = "\x1b_Ga=d,d=a,q=2\x1b\\"
+
 // Model is the Bubble Tea v2 model for the Marp presentation viewer.
 type Model struct {
 	mode               ViewMode
@@ -49,6 +55,7 @@ type Model struct {
 
 	slides          []*parser.Slide
 	currentIndex    int
+	fragmentStep    int
 	overviewIndex   int
 	width           int
 	height          int
@@ -57,12 +64,16 @@ type Model struct {
 	showOverview    bool
 	showHelp        bool
 	reloadIndicator string
+	appConfig       config.AppConfig
+	configModal     ConfigModalState
+	keys            PresentationKeyMap
 
 	parser        *parser.MarpParser
 	imgRenderer   *image.ImageRenderer
 	slideRenderer *renderer.SlideRenderer
 	watcher       *watcher.FileWatcher
 	watchCh       chan struct{}
+	watchDone     chan struct{}
 
 	// Terminal pixel metrics & post-render graphic overlay synchronization
 	cellPxW           int
@@ -71,6 +82,9 @@ type Model struct {
 	detectedAutoProto image.Protocol
 	overlayGen        uint64
 	pendingOverlays   []renderer.GraphicOverlay
+	transition        transitionState
+	quitting          bool
+	lastPrewarmKey    string
 }
 
 // Config provides initial configuration options for the presentation.
@@ -78,6 +92,8 @@ type Config struct {
 	FilePath      string
 	ThemeOverride string
 	FullScreen    bool
+	AppConfig     config.AppConfig
+	ConfigPath    string
 }
 
 // NewModel creates an initialized presentation or file-picker model.
@@ -93,12 +109,37 @@ func NewModel(cfg Config) (*Model, error) {
 		return nil, fmt.Errorf("path not found %s: %w", target, err)
 	}
 
+	appCfg := cfg.AppConfig.Normalized()
+	if cfg.ThemeOverride != "" {
+		appCfg.Theme = cfg.ThemeOverride
+	}
+	if cfg.FullScreen {
+		appCfg.FullScreen = true
+	}
+
+	renderer.SetHeadingImageEnabled(appCfg.HeadingImageEnabled())
+	if appCfg.FontPath != "" {
+		_ = renderer.SetHeadingFontPath(appCfg.FontPath)
+	}
+
+	cfgPath := cfg.ConfigPath
+	if cfgPath == "" {
+		if defPath, err := config.ConfigPath(); err == nil {
+			cfgPath = defPath
+		}
+	}
+
 	m := &Model{
 		width:         80,
 		height:        24,
-		fullScreen:    cfg.FullScreen,
-		themeOverride: cfg.ThemeOverride,
-		parser:        p,
+		fullScreen:    appCfg.FullScreen,
+		themeOverride: appCfg.Theme,
+		appConfig:     appCfg,
+		configModal: ConfigModalState{
+			configPath: cfgPath,
+		},
+		keys:   DefaultPresentationKeyMap(),
+		parser: p,
 	}
 
 	if info.IsDir() {
@@ -160,13 +201,13 @@ func (m *Model) loadFile(filePath string) error {
 		return fmt.Errorf("presentation contains no slides")
 	}
 
-	if m.watcher != nil {
-		_ = m.watcher.Close()
-		m.watcher = nil
-	}
+	m.closeWatcher()
 
 	baseDir := filepath.Dir(filePath)
 	imgR := image.NewImageRenderer(baseDir)
+	if m.appConfig.Protocol != "" && m.appConfig.Protocol != "auto" {
+		imgR.SetProtocolMode(m.appConfig.Protocol)
+	}
 	if m.cellPxW > 0 && m.cellPxH > 0 {
 		imgR.SetCellSize(m.cellPxW, m.cellPxH)
 	}
@@ -184,6 +225,7 @@ func (m *Model) loadFile(filePath string) error {
 	m.pickerDir = baseDir
 	m.slides = slides
 	m.currentIndex = 0
+	m.fragmentStep = 0
 	m.overviewIndex = 0
 	m.hasMarpFrontmatter = hasMarp
 	m.hasAnyFrontmatter = hasFM
@@ -220,20 +262,110 @@ func probeTerminalCmd() tea.Cmd {
 // scheduleOverlayCmd schedules a post-flush graphic overlay pass after Bubble Tea's 60fps
 // cell renderer finishes painting the underlying slide background cells.
 func (m *Model) scheduleOverlayCmd() tea.Cmd {
+	if m.quitting {
+		return nil
+	}
 	m.overlayGen++
 	gen := m.overlayGen
-	return tea.Tick(28*time.Millisecond, func(time.Time) tea.Msg {
+	return tea.Tick(25*time.Millisecond, func(time.Time) tea.Msg {
 		return FlushOverlayMsg{Gen: gen}
 	})
+}
+
+// quitCmd cleanly cancels any pending graphic overlays, clears pixel-layer textures
+// before leaving the alternate screen (preventing Sixel/Kitty ghosting on the main buffer),
+// closes the file watcher, and exits Bubble Tea.
+func (m *Model) quitCmd() tea.Cmd {
+	m.quitting = true
+	m.overlayGen++
+	m.pendingOverlays = nil
+	m.closeWatcher()
+	if m.imgRenderer != nil && m.imgRenderer.IsOverlayProtocol() {
+		if m.imgRenderer.GetProtocol() == image.ProtocolKitty {
+			return tea.Sequence(tea.Raw(kittyClearAllSeq+"\x1b[2J"), tea.Quit)
+		}
+		return tea.Sequence(tea.Raw("\x1b[2J"), tea.Quit)
+	}
+	return tea.Quit
+}
+
+// prewarmSlidesCmd asynchronously renders all slides in the background so heading font images,
+// split background images, and inline PNGs are cached before the user navigates to them.
+func (m *Model) prewarmSlidesCmd() tea.Cmd {
+	if m.quitting || m.mode != ModePresentation || m.width <= 0 || m.height <= 1 || m.slideRenderer == nil || len(m.slides) <= 1 {
+		return nil
+	}
+	proto := image.ProtocolHalfBlock
+	cellW, cellH := 10, 20
+	if m.imgRenderer != nil {
+		proto = m.imgRenderer.GetProtocol()
+		cellW, cellH = m.imgRenderer.GetCellSize()
+	}
+	slideH := m.height - 1
+	key := fmt.Sprintf("%s|%d|%d|%d|%d|%d|%t|%s|%s",
+		m.filePath, len(m.slides), m.width, slideH, cellW, cellH, m.fullScreen, m.themeOverride, proto)
+	if key == m.lastPrewarmKey {
+		return nil
+	}
+	m.lastPrewarmKey = key
+
+	slides := make([]*parser.Slide, len(m.slides))
+	copy(slides, m.slides)
+	curIdx := m.currentIndex
+	sr := m.slideRenderer
+	w := m.width
+	full := m.fullScreen
+	themeOvr := m.themeOverride
+	total := len(slides)
+
+	return func() tea.Msg {
+		workers := min(4, max(1, runtime.NumCPU()))
+		jobs := make(chan *parser.Slide, len(slides))
+		// Prioritize slides near currentIndex first
+		for offset := 1; offset < len(slides); offset++ {
+			if idx := curIdx + offset; idx < len(slides) {
+				jobs <- slides[idx]
+			}
+			if idx := curIdx - offset; idx >= 0 {
+				jobs <- slides[idx]
+			}
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for s := range jobs {
+					_, _ = sr.RenderSlideWithOverlays(s, total, w, slideH, full, themeOvr)
+					_ = sr.RenderSlideCellOnly(s, total, w, slideH, full, themeOvr, -1)
+				}
+			}()
+		}
+		wg.Wait()
+		return nil
+	}
 }
 
 // refreshSlideCmd clears any stale pixel-layer graphics (Sixel/Kitty/iTerm2) and schedules
 // a synchronized post-render overlay draw once the new slide cells are flushed.
 func (m *Model) refreshSlideCmd() tea.Cmd {
 	if m.imgRenderer != nil && m.imgRenderer.IsOverlayProtocol() {
+		if m.imgRenderer.GetProtocol() == image.ProtocolKitty {
+			return tea.Batch(tea.Raw(kittyClearAllSeq), tea.ClearScreen, m.scheduleOverlayCmd())
+		}
 		return tea.Batch(tea.ClearScreen, m.scheduleOverlayCmd())
 	}
 	return nil
+}
+
+// refreshLayoutCmd refreshes the screen after layout/theme/reload changes across all protocols.
+func (m *Model) refreshLayoutCmd() tea.Cmd {
+	if cmd := m.refreshSlideCmd(); cmd != nil {
+		return cmd
+	}
+	return tea.ClearScreen
 }
 
 // clearOverlayGraphicsCmd clears pixel-layer graphics when opening modals or switching away.
@@ -243,17 +375,43 @@ func (m *Model) clearOverlayGraphicsCmd() tea.Cmd {
 		return nil
 	}
 	if m.imgRenderer.GetProtocol() == image.ProtocolKitty {
-		return tea.Batch(tea.ClearScreen, tea.Raw("\x1b_Ga=d,d=a,q=2\x1b\\"))
+		return tea.Batch(tea.ClearScreen, tea.Raw(kittyClearAllSeq))
 	}
 	return tea.ClearScreen
 }
 
+func (m *Model) openPickerForCurrentDir() tea.Cmd {
+	dir := m.pickerDir
+	if dir == "" && m.filePath != "" {
+		dir = filepath.Dir(m.filePath)
+	}
+	if dir == "" {
+		dir = "."
+	}
+	_ = m.openPicker(dir)
+	return m.clearOverlayGraphicsCmd()
+}
+
+func (m *Model) closeWatcher() {
+	if m.watchDone != nil {
+		close(m.watchDone)
+		m.watchDone = nil
+	}
+	if m.watcher != nil {
+		_ = m.watcher.Close()
+		m.watcher = nil
+	}
+}
+
 func (m *Model) startWatcherCmd() tea.Cmd {
 	if m.watcher != nil {
-		m.watchCh = make(chan struct{}, 5)
+		watchCh := make(chan struct{}, 5)
+		watchDone := make(chan struct{})
+		m.watchCh = watchCh
+		m.watchDone = watchDone
 		_ = m.watcher.Start(func() {
 			select {
-			case m.watchCh <- struct{}{}:
+			case watchCh <- struct{}{}:
 			default:
 			}
 		})
@@ -263,12 +421,18 @@ func (m *Model) startWatcherCmd() tea.Cmd {
 }
 
 func (m *Model) waitForFileChange() tea.Cmd {
+	watchCh := m.watchCh
+	watchDone := m.watchDone
 	return func() tea.Msg {
-		if m.watchCh == nil {
+		if watchCh == nil {
 			return nil
 		}
-		<-m.watchCh
-		return FileChangedMsg{}
+		select {
+		case <-watchCh:
+			return FileChangedMsg{}
+		case <-watchDone:
+			return nil
+		}
 	}
 }
 
@@ -278,10 +442,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		m.transition.cancel()
 		if !image.IsInsideMultiplexer() {
-			return m, tea.Batch(tea.Raw("\x1b[16t\x1b[14t"), m.refreshSlideCmd())
+			return m, tea.Batch(tea.Raw("\x1b[16t\x1b[14t"), m.refreshSlideCmd(), m.prewarmSlidesCmd())
 		}
-		return m, m.refreshSlideCmd()
+		return m, tea.Batch(m.refreshSlideCmd(), m.prewarmSlidesCmd())
 
 	case uv.CellSizeEvent:
 		if msg.Width > 0 && msg.Height > 0 {
@@ -289,7 +454,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.cellPxH = msg.Height
 			m.hasExactCellSize = true
 			if m.imgRenderer != nil && m.imgRenderer.SetCellSize(msg.Width, msg.Height) {
-				return m, m.refreshSlideCmd()
+				return m, tea.Batch(m.refreshSlideCmd(), m.prewarmSlidesCmd())
 			}
 		}
 		return m, nil
@@ -302,7 +467,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.cellPxW = pxW
 				m.cellPxH = pxH
 				if m.imgRenderer != nil && m.imgRenderer.SetCellSize(pxW, pxH) {
-					return m, m.refreshSlideCmd()
+					return m, tea.Batch(m.refreshSlideCmd(), m.prewarmSlidesCmd())
 				}
 			}
 		}
@@ -313,7 +478,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if attr == 4 { // DEC Sixel Graphics capability
 				m.detectedAutoProto = image.ProtocolSixel
 				if m.imgRenderer != nil && m.imgRenderer.UpgradeAutoProtocol(image.ProtocolSixel) {
-					return m, m.refreshSlideCmd()
+					return m, tea.Batch(m.refreshSlideCmd(), m.prewarmSlidesCmd())
 				}
 				break
 			}
@@ -321,10 +486,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case FlushOverlayMsg:
-		if msg.Gen != m.overlayGen {
+		if m.quitting || msg.Gen != m.overlayGen || m.transition.active {
 			return m, nil
 		}
-		if m.mode != ModePresentation || m.showHelp || m.showOverview || m.imgRenderer == nil || !m.imgRenderer.IsOverlayProtocol() {
+		if m.mode != ModePresentation || m.showHelp || m.showOverview || m.configModal.open || m.imgRenderer == nil || !m.imgRenderer.IsOverlayProtocol() {
 			return m, nil
 		}
 		seq := renderer.FormatOverlaySequence(m.pendingOverlays, m.imgRenderer.GetProtocol())
@@ -333,240 +498,678 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Raw(seq)
 
+	case TransitionTickMsg:
+		if !m.transition.active || msg.Gen != m.transition.gen {
+			return m, nil
+		}
+		m.transition.step++
+		if m.transition.step >= m.transition.totalSteps {
+			finalOverlays := m.transition.finalOverlays
+			m.transition.cancel()
+			m.pendingOverlays = finalOverlays
+			return m, m.scheduleOverlayCmd()
+		}
+		gen := m.transition.gen
+		interval := m.transition.interval
+		return m, tea.Tick(interval, func(time.Time) tea.Msg {
+			return TransitionTickMsg{Gen: gen}
+		})
+
 	case FileChangedMsg:
+		m.transition.cancel()
+		m.lastPrewarmKey = ""
 		m.reloadFile()
-		m.reloadIndicator = "⚡ RELOADED"
+		m.reloadIndicator = "● RELOADED"
 		clearCmd := tea.Tick(2*time.Second, func(t time.Time) tea.Msg {
 			return ClearReloadMsg{}
 		})
-		return m, tea.Batch(m.refreshSlideCmd(), m.waitForFileChange(), clearCmd)
+		return m, tea.Batch(m.refreshSlideCmd(), m.waitForFileChange(), clearCmd, m.prewarmSlidesCmd())
 
 	case ClearReloadMsg:
 		m.reloadIndicator = ""
 		return m, nil
 
 	case tea.MouseClickMsg:
-		if m.mode != ModePresentation {
+		if m.mode != ModePresentation || m.showHelp || m.showOverview || m.configModal.open {
 			return m, nil
 		}
-		prev := m.currentIndex
 		if msg.Button == tea.MouseLeft {
-			m.nextSlide()
+			return m, m.stepNextSlide()
 		} else if msg.Button == tea.MouseRight {
-			m.prevSlide()
+			return m, m.stepPrevSlide()
 		}
-		if m.currentIndex != prev {
-			return m, m.refreshSlideCmd()
+		return m, nil
+
+	case tea.MouseWheelMsg:
+		switch {
+		case m.configModal.open:
+			if m.configModal.selectingFont {
+				if msg.Button == tea.MouseWheelDown && m.configModal.fontIndex < len(m.configModal.filteredFonts)-1 {
+					m.configModal.fontIndex++
+				} else if msg.Button == tea.MouseWheelUp && m.configModal.fontIndex > 0 {
+					m.configModal.fontIndex--
+				}
+			} else {
+				if msg.Button == tea.MouseWheelDown && m.configModal.selectedRow < cfgRowCount-1 {
+					m.configModal.selectedRow++
+				} else if msg.Button == tea.MouseWheelUp && m.configModal.selectedRow > 0 {
+					m.configModal.selectedRow--
+				}
+			}
+			return m, nil
+		case m.mode == ModeFilePicker:
+			if msg.Button == tea.MouseWheelDown && m.pickerIndex < len(m.pickerEntries)-1 {
+				m.pickerIndex++
+			} else if msg.Button == tea.MouseWheelUp && m.pickerIndex > 0 {
+				m.pickerIndex--
+			}
+			return m, nil
+		case m.showOverview:
+			if msg.Button == tea.MouseWheelDown && m.overviewIndex < len(m.slides)-1 {
+				m.overviewIndex++
+			} else if msg.Button == tea.MouseWheelUp && m.overviewIndex > 0 {
+				m.overviewIndex--
+			}
+			return m, nil
+		case m.mode == ModePresentation && !m.showHelp:
+			if msg.Button == tea.MouseWheelDown {
+				return m, m.stepNextSlide()
+			} else if msg.Button == tea.MouseWheelUp {
+				return m, m.stepPrevSlide()
+			}
+		}
+		return m, nil
+
+	case tea.PasteMsg:
+		if m.configModal.open && m.configModal.selectingFont && m.configModal.fontInputInit {
+			prev := m.configModal.fontInput.Value()
+			var cmd tea.Cmd
+			m.configModal.fontInput, cmd = m.configModal.fontInput.Update(msg)
+			if m.configModal.fontInput.Value() != prev {
+				m.configModal.applyFontFilter("")
+			}
+			return m, cmd
 		}
 		return m, nil
 
 	case tea.KeyPressMsg:
-		key := msg.String()
-
-		// Handle File Picker Mode
-		if m.mode == ModeFilePicker {
-			switch key {
-			case "q", "esc", "ctrl+c":
-				if m.watcher != nil {
-					_ = m.watcher.Close()
-				}
-				return m, tea.Quit
-			case "up", "k":
-				if m.pickerIndex > 0 {
-					m.pickerIndex--
-				}
-			case "down", "j":
-				if m.pickerIndex < len(m.pickerEntries)-1 {
-					m.pickerIndex++
-				}
-			case "g", "home":
-				m.pickerIndex = 0
-			case "G", "end":
-				if len(m.pickerEntries) > 0 {
-					m.pickerIndex = len(m.pickerEntries) - 1
-				}
-			case "backspace", "left", "h":
-				parent := filepath.Dir(m.pickerDir)
-				if parent != "" && parent != m.pickerDir {
-					if err := m.openPicker(parent); err != nil {
-						m.pickerErr = err.Error()
-					}
-				}
-			case "r":
-				if err := m.openPicker(m.pickerDir); err != nil {
-					m.pickerErr = err.Error()
-				}
-			case "enter", "space", "right", "l":
-				if m.pickerIndex >= 0 && m.pickerIndex < len(m.pickerEntries) {
-					selected := m.pickerEntries[m.pickerIndex]
-					if selected.IsDir {
-						if err := m.openPicker(selected.FullPath); err != nil {
-							m.pickerErr = err.Error()
-						}
-						return m, nil
-					}
-					if err := m.loadFile(selected.FullPath); err != nil {
-						m.pickerErr = err.Error()
-						return m, nil
-					}
-					return m, tea.Batch(tea.ClearScreen, m.startWatcherCmd(), m.scheduleOverlayCmd())
-				}
-			}
-			return m, nil
-		}
-
-		// Handle Missing Marp Frontmatter Warning Mode
-		if m.mode == ModeFrontmatterWarning {
-			switch key {
-			case "q", "esc", "ctrl+c":
-				if m.watcher != nil {
-					_ = m.watcher.Close()
-				}
-				return m, tea.Quit
-			case "enter", "space":
-				m.mode = ModePresentation
-				return m, m.refreshSlideCmd()
-			case "b":
-				dir := m.pickerDir
-				if dir == "" && m.filePath != "" {
-					dir = filepath.Dir(m.filePath)
-				}
-				if dir == "" {
-					dir = "."
-				}
-				_ = m.openPicker(dir)
-				return m, m.clearOverlayGraphicsCmd()
-			}
-			return m, nil
-		}
-
-		// If help modal is open, any key or ? closes it
-		if m.showHelp {
-			m.showHelp = false
-			return m, m.refreshSlideCmd()
-		}
-
-		// If overview modal is open
-		if m.showOverview {
-			switch key {
-			case "esc", "o", "tab", "q":
-				m.showOverview = false
-				return m, m.refreshSlideCmd()
-			case "up", "k":
-				if m.overviewIndex > 0 {
-					m.overviewIndex--
-				}
-			case "down", "j":
-				if m.overviewIndex < len(m.slides)-1 {
-					m.overviewIndex++
-				}
-			case "enter", "space":
-				m.currentIndex = m.overviewIndex
-				m.showOverview = false
-				return m, m.refreshSlideCmd()
-			}
-			return m, nil
-		}
-
-		// Standard navigation
-		switch key {
-		case "q", "ctrl+c":
-			if m.watcher != nil {
-				_ = m.watcher.Close()
-			}
-			if m.imgRenderer != nil && m.imgRenderer.GetProtocol() == image.ProtocolKitty {
-				return m, tea.Sequence(tea.Raw("\x1b_Ga=d,d=a,q=2\x1b\\"), tea.Quit)
-			}
-			return m, tea.Quit
-
-		case "right", "down", "l", "j", "space", "enter", "pgdown":
-			prev := m.currentIndex
-			m.nextSlide()
-			if m.currentIndex != prev {
-				return m, m.refreshSlideCmd()
-			}
-
-		case "left", "up", "h", "k", "backspace", "pgup":
-			prev := m.currentIndex
-			m.prevSlide()
-			if m.currentIndex != prev {
-				return m, m.refreshSlideCmd()
-			}
-
-		case "g", "home":
-			if m.currentIndex != 0 {
-				m.currentIndex = 0
-				return m, m.refreshSlideCmd()
-			}
-
-		case "G", "end":
-			last := len(m.slides) - 1
-			if m.currentIndex != last {
-				m.currentIndex = last
-				return m, m.refreshSlideCmd()
-			}
-
-		case "o", "tab":
-			m.overviewIndex = m.currentIndex
-			m.showOverview = true
-			return m, m.clearOverlayGraphicsCmd()
-
-		case "?":
-			m.showHelp = true
-			return m, m.clearOverlayGraphicsCmd()
-
-		case "f":
-			m.fullScreen = !m.fullScreen
-			return m, tea.Batch(tea.ClearScreen, m.scheduleOverlayCmd())
-
-		case "t":
-			// Cycle theme: auto -> default -> gaia -> uncover -> auto
-			switch m.themeOverride {
-			case "":
-				m.themeOverride = "default"
-			case "default":
-				m.themeOverride = "gaia"
-			case "gaia":
-				m.themeOverride = "uncover"
-			default:
-				m.themeOverride = ""
-			}
-			return m, tea.Batch(tea.ClearScreen, m.scheduleOverlayCmd())
-
-		case "r":
-			m.reloadFile()
-			m.reloadIndicator = "⚡ RELOADED"
-			clearIndicatorCmd := tea.Tick(2*time.Second, func(t time.Time) tea.Msg {
-				return ClearReloadMsg{}
-			})
-			return m, tea.Batch(tea.ClearScreen, clearIndicatorCmd, m.scheduleOverlayCmd())
-
-		case "b":
-			dir := m.pickerDir
-			if dir == "" && m.filePath != "" {
-				dir = filepath.Dir(m.filePath)
-			}
-			if dir == "" {
-				dir = "."
-			}
-			_ = m.openPicker(dir)
-			return m, m.clearOverlayGraphicsCmd()
-		}
+		return m, m.handleKeyPress(msg)
 	}
 
 	return m, nil
 }
 
-func (m *Model) nextSlide() {
-	if m.currentIndex < len(m.slides)-1 {
-		m.currentIndex++
+func (m *Model) handleKeyPress(msg tea.KeyPressMsg) tea.Cmd {
+	if m.configModal.open {
+		return m.handleConfigKey(msg)
+	}
+	k := msg.String()
+	switch m.mode {
+	case ModeFilePicker:
+		return m.handlePickerKey(k)
+	case ModeFrontmatterWarning:
+		return m.handleWarningKey(k)
+	}
+
+	if m.showHelp {
+		m.showHelp = false
+		return m.refreshSlideCmd()
+	}
+	if m.showOverview {
+		return m.handleOverviewKey(k)
+	}
+	return m.handlePresentationKey(msg)
+}
+
+func (m *Model) openConfigModal() tea.Cmd {
+	m.transition.cancel()
+	m.configModal.open = true
+	m.configModal.selectingFont = false
+	m.configModal.statusMsg = ""
+	m.configModal.statusIsErr = false
+	m.appConfig.Theme = m.themeOverride
+	m.appConfig.FullScreen = m.fullScreen
+	return m.clearOverlayGraphicsCmd()
+}
+
+func (m *Model) saveAppConfig() {
+	path := m.configModal.configPath
+	if path == "" {
+		var err error
+		path, err = config.ConfigPath()
+		if err != nil {
+			m.configModal.statusMsg = "Error: " + err.Error()
+			m.configModal.statusIsErr = true
+			return
+		}
+		m.configModal.configPath = path
+	}
+	if err := config.SaveTo(path, m.appConfig); err != nil {
+		m.configModal.statusMsg = "Save failed: " + err.Error()
+		m.configModal.statusIsErr = true
+		return
+	}
+	m.configModal.dirty = false
+	m.configModal.statusMsg = "Saved: " + path
+	m.configModal.statusIsErr = false
+}
+
+func (m *Model) handleConfigKey(msg tea.KeyPressMsg) tea.Cmd {
+	k := msg.String()
+	if k == "ctrl+c" {
+		return m.quitCmd()
+	}
+
+	if m.configModal.selectingFont {
+		switch k {
+		case "esc":
+			m.configModal.closeFontPicker()
+			return nil
+		case "up":
+			if m.configModal.fontIndex > 0 {
+				m.configModal.fontIndex--
+			}
+			return nil
+		case "down":
+			if m.configModal.fontIndex < len(m.configModal.filteredFonts)-1 {
+				m.configModal.fontIndex++
+			}
+			return nil
+		case "pgup":
+			m.configModal.fontIndex = max(0, m.configModal.fontIndex-10)
+			return nil
+		case "pgdown":
+			if len(m.configModal.filteredFonts) > 0 {
+				m.configModal.fontIndex = min(len(m.configModal.filteredFonts)-1, m.configModal.fontIndex+10)
+			}
+			return nil
+		case "enter":
+			if m.configModal.fontIndex >= 0 && m.configModal.fontIndex < len(m.configModal.filteredFonts) {
+				chosen := m.configModal.filteredFonts[m.configModal.fontIndex]
+				if err := renderer.SetHeadingFontPath(chosen.Path); err != nil {
+					m.configModal.statusMsg = err.Error()
+					m.configModal.statusIsErr = true
+				} else {
+					m.appConfig.FontPath = chosen.Path
+					m.lastPrewarmKey = ""
+					m.configModal.dirty = true
+					m.configModal.statusMsg = "Font applied: " + chosen.Name
+					m.configModal.statusIsErr = false
+					m.configModal.closeFontPicker()
+				}
+			}
+			return nil
+		default:
+			m.configModal.ensureFontInput()
+			prev := m.configModal.fontInput.Value()
+			var cmd tea.Cmd
+			m.configModal.fontInput, cmd = m.configModal.fontInput.Update(msg)
+			if m.configModal.fontInput.Value() != prev {
+				m.configModal.applyFontFilter("")
+			}
+			return cmd
+		}
+	}
+
+	switch k {
+	case "esc", "c", "q":
+		m.configModal.open = false
+		if m.mode == ModePresentation {
+			return tea.Batch(m.refreshLayoutCmd(), m.prewarmSlidesCmd())
+		}
+		return tea.ClearScreen
+	case "up", "k":
+		if m.configModal.selectedRow > 0 {
+			m.configModal.selectedRow--
+		}
+	case "down", "j":
+		if m.configModal.selectedRow < cfgRowCount-1 {
+			m.configModal.selectedRow++
+		}
+	case "s":
+		m.saveAppConfig()
+	case "enter":
+		if m.configModal.selectedRow == cfgRowHeadingFont {
+			m.configModal.openFontPicker(m.appConfig.FontPath)
+		} else {
+			m.saveAppConfig()
+		}
+	case "left", "h", "right", "l", "space":
+		delta := 1
+		if k == "left" || k == "h" {
+			delta = -1
+		}
+		m.applyConfigRowAction(delta)
+	}
+	return nil
+}
+
+func (m *Model) applyConfigRowAction(delta int) {
+	m.configModal.statusMsg = ""
+	m.configModal.statusIsErr = false
+
+	switch m.configModal.selectedRow {
+	case cfgRowTheme:
+		themes := []string{"", "default", "gaia", "uncover"}
+		idx := 0
+		for i, t := range themes {
+			if t == m.appConfig.Theme {
+				idx = i
+				break
+			}
+		}
+		next := themes[(idx+delta+len(themes))%len(themes)]
+		m.appConfig.Theme = next
+		m.themeOverride = next
+		m.lastPrewarmKey = ""
+		m.configModal.dirty = true
+
+	case cfgRowLayout:
+		m.fullScreen = !m.fullScreen
+		m.appConfig.FullScreen = m.fullScreen
+		m.lastPrewarmKey = ""
+		m.configModal.dirty = true
+
+	case cfgRowTransition:
+		modes := []string{
+			config.TransitionNone,
+			config.TransitionFade,
+			config.TransitionSlide,
+			config.TransitionSlideVertical,
+		}
+		cur := m.appConfig.Normalized().Transition
+		idx := 0
+		for i, mode := range modes {
+			if mode == cur {
+				idx = i
+				break
+			}
+		}
+		m.appConfig.Transition = modes[(idx+delta+len(modes))%len(modes)]
+		m.configModal.dirty = true
+
+	case cfgRowTransitionDuration:
+		presets := []int{150, 250, 350, 500, 700, 1000}
+		cur := m.appConfig.Normalized().TransitionDurationMs
+		idx := 0
+		bestDiff := 1 << 30
+		for i, ms := range presets {
+			diff := cur - ms
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff < bestDiff {
+				bestDiff = diff
+				idx = i
+			}
+		}
+		m.appConfig.TransitionDurationMs = presets[(idx+delta+len(presets))%len(presets)]
+		m.configModal.dirty = true
+
+	case cfgRowProtocol:
+		protos := []string{"auto", "sixel", "kitty", "iterm2", "halfblock"}
+		idx := 0
+		for i, p := range protos {
+			if p == m.appConfig.Protocol {
+				idx = i
+				break
+			}
+		}
+		next := protos[(idx+delta+len(protos))%len(protos)]
+		m.appConfig.Protocol = next
+		if m.imgRenderer != nil {
+			m.imgRenderer.SetProtocolMode(next)
+			if next == "auto" && m.detectedAutoProto != "" {
+				m.imgRenderer.UpgradeAutoProtocol(m.detectedAutoProto)
+			}
+		}
+		m.lastPrewarmKey = ""
+		m.configModal.dirty = true
+
+	case cfgRowHeadingImage:
+		next := !m.appConfig.HeadingImageEnabled()
+		m.appConfig.SetHeadingImageEnabled(next)
+		renderer.SetHeadingImageEnabled(next)
+		m.lastPrewarmKey = ""
+		m.configModal.dirty = true
+
+	case cfgRowHeadingFont:
+		m.configModal.openFontPicker(m.appConfig.FontPath)
+
+	case cfgRowSave:
+		m.saveAppConfig()
 	}
 }
 
-func (m *Model) prevSlide() {
+func (m *Model) handlePickerKey(key string) tea.Cmd {
+	switch key {
+	case "q", "Q", "esc", "ctrl+c":
+		return m.quitCmd()
+	case "up", "k":
+		if m.pickerIndex > 0 {
+			m.pickerIndex--
+		}
+	case "down", "j":
+		if m.pickerIndex < len(m.pickerEntries)-1 {
+			m.pickerIndex++
+		}
+	case "g", "home":
+		m.pickerIndex = 0
+	case "G", "end":
+		if len(m.pickerEntries) > 0 {
+			m.pickerIndex = len(m.pickerEntries) - 1
+		}
+	case "backspace", "left", "h":
+		parent := filepath.Dir(m.pickerDir)
+		if parent != "" && parent != m.pickerDir {
+			if err := m.openPicker(parent); err != nil {
+				m.pickerErr = err.Error()
+			}
+		}
+	case "r":
+		if err := m.openPicker(m.pickerDir); err != nil {
+			m.pickerErr = err.Error()
+		}
+	case "c":
+		return m.openConfigModal()
+	case "enter", "space", "right", "l":
+		if m.pickerIndex >= 0 && m.pickerIndex < len(m.pickerEntries) {
+			selected := m.pickerEntries[m.pickerIndex]
+			if selected.IsDir {
+				if err := m.openPicker(selected.FullPath); err != nil {
+					m.pickerErr = err.Error()
+				}
+				return nil
+			}
+			if err := m.loadFile(selected.FullPath); err != nil {
+				m.pickerErr = err.Error()
+				return nil
+			}
+			return tea.Batch(m.refreshLayoutCmd(), m.startWatcherCmd(), m.prewarmSlidesCmd())
+		}
+	}
+	return nil
+}
+
+func (m *Model) handleWarningKey(key string) tea.Cmd {
+	switch key {
+	case "q", "Q", "esc", "ctrl+c":
+		return m.quitCmd()
+	case "enter", "space":
+		m.mode = ModePresentation
+		return tea.Batch(m.refreshSlideCmd(), m.prewarmSlidesCmd())
+	case "b":
+		return m.openPickerForCurrentDir()
+
+	case "c":
+		return m.openConfigModal()
+	}
+	return nil
+}
+
+func (m *Model) handleOverviewKey(key string) tea.Cmd {
+	switch key {
+	case "esc", "o", "tab", "q":
+		m.showOverview = false
+		return m.refreshSlideCmd()
+	case "up", "k":
+		if m.overviewIndex > 0 {
+			m.overviewIndex--
+		}
+	case "down", "j":
+		if m.overviewIndex < len(m.slides)-1 {
+			m.overviewIndex++
+		}
+	case "enter", "space":
+		m.showOverview = false
+		return m.jumpToSlide(m.overviewIndex)
+	}
+	return nil
+}
+
+func (m *Model) handlePresentationKey(msg tea.KeyPressMsg) tea.Cmd {
+	switch {
+	case key.Matches(msg, m.keys.Quit):
+		return m.quitCmd()
+
+	case key.Matches(msg, m.keys.Next):
+		return m.stepNextSlide()
+
+	case key.Matches(msg, m.keys.Prev):
+		return m.stepPrevSlide()
+
+	case key.Matches(msg, m.keys.First):
+		return m.jumpToSlide(0)
+
+	case key.Matches(msg, m.keys.Last):
+		return m.jumpToSlide(len(m.slides) - 1)
+
+	case key.Matches(msg, m.keys.Overview):
+		m.transition.cancel()
+		m.overviewIndex = m.currentIndex
+		m.showOverview = true
+		return m.clearOverlayGraphicsCmd()
+
+	case key.Matches(msg, m.keys.Help):
+		m.transition.cancel()
+		m.showHelp = true
+		return m.clearOverlayGraphicsCmd()
+
+	case key.Matches(msg, m.keys.FullScreen):
+		m.transition.cancel()
+		m.fullScreen = !m.fullScreen
+		return tea.Batch(m.refreshLayoutCmd(), m.prewarmSlidesCmd())
+
+	case key.Matches(msg, m.keys.Theme):
+		m.transition.cancel()
+		// Cycle theme: auto -> default -> gaia -> uncover -> auto
+		switch m.themeOverride {
+		case "":
+			m.themeOverride = "default"
+		case "default":
+			m.themeOverride = "gaia"
+		case "gaia":
+			m.themeOverride = "uncover"
+		default:
+			m.themeOverride = ""
+		}
+		return tea.Batch(m.refreshLayoutCmd(), m.prewarmSlidesCmd())
+
+	case key.Matches(msg, m.keys.Reload):
+		m.transition.cancel()
+		m.lastPrewarmKey = ""
+		m.reloadFile()
+		m.reloadIndicator = "● RELOADED"
+		clearIndicatorCmd := tea.Tick(2*time.Second, func(t time.Time) tea.Msg {
+			return ClearReloadMsg{}
+		})
+		return tea.Batch(m.refreshLayoutCmd(), clearIndicatorCmd, m.prewarmSlidesCmd())
+
+	case key.Matches(msg, m.keys.Browse):
+		m.transition.cancel()
+		return m.openPickerForCurrentDir()
+
+	case key.Matches(msg, m.keys.Settings):
+		return m.openConfigModal()
+	}
+	return nil
+}
+
+func (m *Model) renderCurrentSlideCellFrame() (string, []renderer.GraphicOverlay) {
+	if len(m.slides) == 0 || m.slideRenderer == nil {
+		return "", nil
+	}
+	currentSlide := m.slides[m.currentIndex]
+	fragStep := -1
+	if currentSlide.FragmentCount > 0 {
+		fragStep = m.fragmentStep
+	}
+	return m.slideRenderer.RenderSlideWithStep(
+		currentSlide,
+		len(m.slides),
+		m.width,
+		max(1, m.height-1),
+		m.fullScreen,
+		m.themeOverride,
+		fragStep,
+	)
+}
+
+func (m *Model) renderCurrentSlideCellOnly() string {
+	if len(m.slides) == 0 || m.slideRenderer == nil {
+		return ""
+	}
+	currentSlide := m.slides[m.currentIndex]
+	fragStep := -1
+	if currentSlide.FragmentCount > 0 {
+		fragStep = m.fragmentStep
+	}
+	return m.slideRenderer.RenderSlideCellOnly(
+		currentSlide,
+		len(m.slides),
+		m.width,
+		max(1, m.height-1),
+		m.fullScreen,
+		m.themeOverride,
+		fragStep,
+	)
+}
+
+func (m *Model) currentVisibleSlideFrame() string {
+	if m.transition.active {
+		return renderTransitionFrame(m.transition, m.width, max(1, m.height-1))
+	}
+	return m.renderCurrentSlideCellOnly()
+}
+
+func (m *Model) startTransitionCmd(prevFrame string, dir int) tea.Cmd {
+	norm := m.appConfig.Normalized()
+	mode := norm.Transition
+	if mode == config.TransitionNone || prevFrame == "" || m.width <= 0 || m.height <= 1 {
+		m.transition.cancel()
+		return m.refreshSlideCmd()
+	}
+
+	// Pre-render the target slide overlays and cell-only frame BEFORE starting the transition.
+	_, finalOverlays := m.renderCurrentSlideCellFrame()
+	toFrame := m.renderCurrentSlideCellOnly()
+	steps, interval := computeTransitionTiming(norm.TransitionDurationMs)
+
+	m.transition.gen++
+	m.transition.active = true
+	m.transition.mode = mode
+	m.transition.direction = dir
+	m.transition.step = 1
+	m.transition.totalSteps = steps
+	m.transition.interval = interval
+	m.transition.fromFrame = prevFrame
+	m.transition.toFrame = toFrame
+	m.transition.finalOverlays = finalOverlays
+
+	gen := m.transition.gen
+	tickCmd := tea.Tick(interval, func(time.Time) tea.Msg {
+		return TransitionTickMsg{Gen: gen}
+	})
+	if clearCmd := m.clearOverlayGraphicsCmd(); clearCmd != nil {
+		return tea.Batch(clearCmd, tickCmd)
+	}
+	return tickCmd
+}
+
+func (m *Model) stepNextSlide() tea.Cmd {
+	prevIdx := m.currentIndex
+	var prevFrame string
+	if m.appConfig.Normalized().Transition != config.TransitionNone && len(m.slides) > 0 {
+		cur := m.slides[m.currentIndex]
+		if (cur.FragmentCount == 0 || m.fragmentStep >= cur.FragmentCount) && m.currentIndex < len(m.slides)-1 {
+			prevFrame = m.currentVisibleSlideFrame()
+		}
+	}
+	if !m.nextSlide() {
+		return nil
+	}
+	if m.currentIndex != prevIdx {
+		return m.startTransitionCmd(prevFrame, +1)
+	}
+	m.transition.cancel()
+	return m.refreshSlideCmd()
+}
+
+func (m *Model) stepPrevSlide() tea.Cmd {
+	prevIdx := m.currentIndex
+	var prevFrame string
+	if m.appConfig.Normalized().Transition != config.TransitionNone && len(m.slides) > 0 {
+		if m.fragmentStep == 0 && m.currentIndex > 0 {
+			prevFrame = m.currentVisibleSlideFrame()
+		}
+	}
+	if !m.prevSlide() {
+		return nil
+	}
+	if m.currentIndex != prevIdx {
+		return m.startTransitionCmd(prevFrame, -1)
+	}
+	m.transition.cancel()
+	return m.refreshSlideCmd()
+}
+
+func (m *Model) jumpToSlide(targetIdx int) tea.Cmd {
+	if len(m.slides) == 0 {
+		return nil
+	}
+	targetIdx = max(0, min(len(m.slides)-1, targetIdx))
+	if m.currentIndex == targetIdx && m.fragmentStep == 0 {
+		return m.refreshSlideCmd()
+	}
+	prevIdx := m.currentIndex
+	prevFrame := ""
+	if targetIdx != prevIdx && m.appConfig.Normalized().Transition != config.TransitionNone {
+		prevFrame = m.currentVisibleSlideFrame()
+	}
+	m.currentIndex = targetIdx
+	m.fragmentStep = 0
+	if targetIdx != prevIdx {
+		dir := 1
+		if targetIdx < prevIdx {
+			dir = -1
+		}
+		return m.startTransitionCmd(prevFrame, dir)
+	}
+	m.transition.cancel()
+	return m.refreshSlideCmd()
+}
+
+func (m *Model) nextSlide() bool {
+	if len(m.slides) == 0 {
+		return false
+	}
+	cur := m.slides[m.currentIndex]
+	if cur.FragmentCount > 0 && m.fragmentStep < cur.FragmentCount {
+		m.fragmentStep++
+		return true
+	}
+	if m.currentIndex < len(m.slides)-1 {
+		m.currentIndex++
+		m.fragmentStep = 0
+		return true
+	}
+	return false
+}
+
+func (m *Model) prevSlide() bool {
+	if len(m.slides) == 0 {
+		return false
+	}
+	if m.fragmentStep > 0 {
+		m.fragmentStep--
+		return true
+	}
 	if m.currentIndex > 0 {
 		m.currentIndex--
+		m.fragmentStep = m.slides[m.currentIndex].FragmentCount
+		return true
 	}
+	return false
 }
 
 func (m *Model) reloadFile() {
@@ -587,18 +1190,38 @@ func (m *Model) reloadFile() {
 	if err != nil || len(slides) == 0 {
 		return
 	}
+	if m.imgRenderer != nil {
+		m.imgRenderer.ClearCache()
+	}
 	m.slides = slides
 	if m.currentIndex >= len(m.slides) {
 		m.currentIndex = len(m.slides) - 1
+	}
+	if cur := m.slides[m.currentIndex]; m.fragmentStep > cur.FragmentCount {
+		m.fragmentStep = cur.FragmentCount
 	}
 }
 
 // View renders the TUI screen using Bubble Tea v2's tea.View.
 func (m *Model) View() tea.View {
+	if m.quitting {
+		m.pendingOverlays = nil
+		v := tea.NewView("")
+		v.AltScreen = true
+		return v
+	}
+
 	if m.mode == ModeFilePicker {
 		m.pendingOverlays = nil
-		v := tea.NewView(RenderFilePicker(m.pickerDir, m.pickerEntries, m.pickerIndex, m.width, m.height, m.pickerErr))
+		pickerView := RenderFilePicker(m.pickerDir, m.pickerEntries, m.pickerIndex, m.width, m.height, m.pickerErr)
+		if m.configModal.open {
+			pal := theme.ResolvePalette(parser.Directives{}, m.themeOverride)
+			modal := RenderConfigModal(m.configModal, m.appConfig, m.width, m.height, pal)
+			pickerView = overlayCenter(m.width, m.height, pickerView, modal)
+		}
+		v := tea.NewView(pickerView)
 		v.AltScreen = true
+		v.MouseMode = tea.MouseModeCellMotion
 		return v
 	}
 
@@ -619,18 +1242,22 @@ func (m *Model) View() tea.View {
 	currentSlide := m.slides[m.currentIndex]
 	pal := theme.ResolvePalette(currentSlide.Directives, m.themeOverride)
 
-	// Render main slide and extract any pixel-layer graphic overlays (Sixel, Kitty/Ghostty, iTerm2)
-	slideOutput, overlays := m.slideRenderer.RenderSlideWithOverlays(
-		currentSlide,
-		len(m.slides),
-		m.width,
-		m.height-1, // 1 line for status bar
-		m.fullScreen,
-		m.themeOverride,
-	)
+	var slideOutput string
+	var overlays []renderer.GraphicOverlay
+	modalOpen := m.configModal.open || m.showOverview || m.showHelp
+	if m.transition.active && !modalOpen {
+		slideOutput = renderTransitionFrame(m.transition, m.width, max(1, m.height-1))
+		m.pendingOverlays = nil
+	} else {
+		slideOutput, overlays = m.renderCurrentSlideCellFrame()
+	}
 
-	// Overlays (Overview or Help modal)
-	if m.showOverview {
+	// Overlays (Config, Overview, or Help modal)
+	if m.configModal.open {
+		m.pendingOverlays = nil
+		modal := RenderConfigModal(m.configModal, m.appConfig, m.width, m.height, pal)
+		slideOutput = overlayCenter(m.width, m.height-1, slideOutput, modal)
+	} else if m.showOverview {
 		m.pendingOverlays = nil
 		modal := RenderOverviewModal(m.slides, m.currentIndex, m.overviewIndex, m.width, m.height, pal)
 		slideOutput = overlayCenter(m.width, m.height-1, slideOutput, modal)
@@ -638,7 +1265,7 @@ func (m *Model) View() tea.View {
 		m.pendingOverlays = nil
 		modal := RenderHelpModal(m.width, m.height, pal)
 		slideOutput = overlayCenter(m.width, m.height-1, slideOutput, modal)
-	} else {
+	} else if !m.transition.active {
 		m.pendingOverlays = overlays
 	}
 
@@ -663,13 +1290,10 @@ func (m *Model) renderStatusBar(pal theme.Palette) string {
 	barBg := "\x1b[48;2;18;21;28m" // #12151C
 	mutedFg := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.Muted)).Background(lipgloss.Color("#12151C"))
 
-	slideTitle := ExtractSlideTitle(m.slides[m.currentIndex])
-	if len(slideTitle) > 24 {
-		slideTitle = slideTitle[:21] + "..."
-	}
+	slideTitle := truncateUI(ExtractSlideTitle(m.slides[m.currentIndex]), 24)
 	marpWarn := ""
 	if !m.hasMarpFrontmatter {
-		marpWarn = " [⚠ No marp:true]"
+		marpWarn = " [no marp:true]"
 	}
 	fileInfo := mutedFg.Render(fmt.Sprintf(" %s (%s)%s · %s", baseName, themeName, marpWarn, slideTitle))
 
@@ -698,20 +1322,24 @@ func (m *Model) renderStatusBar(pal theme.Palette) string {
 
 	centerBadge := centerStyle.Render(centerText) + mutedFg.Render(dots)
 
-	// Right indicator: slide numbers and percentage
+	// Right indicator: slide numbers, optional fragment progress, and percentage
 	pct := int(float64(m.currentIndex+1) / float64(len(m.slides)) * 100)
+	fragInfo := ""
+	if cur := m.slides[m.currentIndex]; cur.FragmentCount > 0 {
+		fragInfo = fmt.Sprintf(" [%d/%d]", m.fragmentStep, cur.FragmentCount)
+	}
 	pageInfo := lipgloss.NewStyle().
 		Foreground(lipgloss.Color(pal.Primary)).
 		Background(lipgloss.Color("#12151C")).
 		Bold(true).
-		Render(fmt.Sprintf("%d/%d (%d%%) [?] Help ", m.currentIndex+1, len(m.slides), pct))
+		Render(fmt.Sprintf("%d/%d%s (%d%%) [?] Help ", m.currentIndex+1, len(m.slides), fragInfo, pct))
 
 	// Layout status bar across terminal width
 	leftW := lipgloss.Width(fileInfo)
 	centerW := lipgloss.Width(centerBadge)
 	rightW := lipgloss.Width(pageInfo)
 
-	gap1 := (m.width - centerW) / 2 - leftW
+	gap1 := (m.width-centerW)/2 - leftW
 	if gap1 < 1 {
 		gap1 = 1
 	}
@@ -726,43 +1354,15 @@ func (m *Model) renderStatusBar(pal theme.Palette) string {
 }
 
 func overlayCenter(screenW, screenH int, background, modal string) string {
-	bgLines := strings.Split(background, "\n")
-	modalLines := strings.Split(modal, "\n")
-	if len(modalLines) == 0 {
+	if modal == "" {
 		return background
 	}
+	modalW := lipgloss.Width(modal)
+	modalH := lipgloss.Height(modal)
+	startX := max(0, (screenW-modalW)/2)
+	startY := max(0, (screenH-modalH)/2)
 
-	modalH := len(modalLines)
-	modalW := lipgloss.Width(modalLines[0])
-	startY := (screenH - modalH) / 2
-	startX := (screenW - modalW) / 2
-	if startY < 0 {
-		startY = 0
-	}
-	if startX < 0 {
-		startX = 0
-	}
-
-	out := make([]string, len(bgLines))
-	stageBg := "\x1b[48;2;15;17;23m"
-	reset := "\x1b[0m"
-
-	for y := 0; y < len(bgLines); y++ {
-		if y >= startY && y < startY+modalH {
-			mLine := modalLines[y-startY]
-			left := ""
-			if startX > 0 {
-				left = strings.Repeat(" ", startX)
-			}
-			rightW := screenW - startX - modalW
-			right := ""
-			if rightW > 0 {
-				right = strings.Repeat(" ", rightW)
-			}
-			out[y] = stageBg + left + reset + mLine + stageBg + right + reset
-		} else {
-			out[y] = bgLines[y]
-		}
-	}
-	return strings.Join(out, "\n")
+	bgLayer := lipgloss.NewLayer(background).X(0).Y(0).Z(0)
+	modalLayer := lipgloss.NewLayer(modal).X(startX).Y(startY).Z(1)
+	return lipgloss.NewCompositor(bgLayer, modalLayer).Render()
 }

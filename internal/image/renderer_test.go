@@ -147,8 +147,10 @@ func TestKittyAndSixelProtocols(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected kitty render error: %v", err)
 	}
-	if !strings.Contains(kittyOut, "a=T,q=2,C=1,f=100,c=10,r=2") {
-		t.Errorf("expected Kitty sequence with q=2,C=1, got %q", kittyOut[:min(40, len(kittyOut))])
+	for _, token := range []string{"\x1b_G", "a=T", "q=2", "C=1", "f=100", "c=10", "r=2", ";"} {
+		if !strings.Contains(kittyOut, token) {
+			t.Errorf("expected Kitty sequence containing %q, got %q", token, kittyOut[:min(60, len(kittyOut))])
+		}
 	}
 
 	// Test Sixel sequence uses P2=1 transparent mode

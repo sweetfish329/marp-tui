@@ -64,7 +64,7 @@ func RenderOverviewModal(slides []*parser.Slide, currentIdx int, selectedIdx int
 		Width(modalW - 4).
 		Align(lipgloss.Center)
 
-	header := headerStyle.Render("SLIDE JUMP (↑/↓ to select, Enter to jump, Esc to close)")
+	header := headerStyle.Render("SLIDES")
 
 	// Visible slice
 	maxItems := modalH - 4
@@ -113,7 +113,14 @@ func RenderOverviewModal(slides []*parser.Slide, currentIdx int, selectedIdx int
 		}
 	}
 
-	content := header + "\n\n" + listSb.String()
+	footer := lipgloss.NewStyle().
+		Width(modalW - 4).
+		Background(lipgloss.Color("#1F2430")).
+		Foreground(lipgloss.Color("#8B95A5")).
+		Align(lipgloss.Center).
+		Render("↑/↓ select  enter jump  esc close")
+
+	content := header + "\n\n" + listSb.String() + "\n\n" + footer
 
 	modalStyle := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
@@ -128,14 +135,10 @@ func RenderOverviewModal(slides []*parser.Slide, currentIdx int, selectedIdx int
 }
 
 // RenderHelpModal renders an overlay dialog with key shortcuts.
-func RenderHelpModal(width, height int, pal theme.Palette) string {
+func RenderHelpModal(width, _ int, pal theme.Palette) string {
 	modalW := min(width-8, 60)
 	if modalW < 30 {
 		modalW = 30
-	}
-	modalH := min(height-6, 16)
-	if modalH < 10 {
-		modalH = 10
 	}
 
 	headerStyle := lipgloss.NewStyle().
@@ -146,7 +149,7 @@ func RenderHelpModal(width, height int, pal theme.Palette) string {
 		Width(modalW - 4).
 		Align(lipgloss.Center)
 
-	header := headerStyle.Render("KEYBOARD SHORTCUTS")
+	header := headerStyle.Render("SHORTCUTS")
 
 	var sb strings.Builder
 	keyStyle := lipgloss.NewStyle().
@@ -159,12 +162,25 @@ func RenderHelpModal(width, height int, pal theme.Palette) string {
 		Foreground(lipgloss.Color("#ECEFF4")).
 		Background(lipgloss.Color("#161922"))
 
-	for _, item := range DefaultKeyHelp {
-		line := keyStyle.Render(item.Key) + " " + descStyle.Render(item.Desc)
-		sb.WriteString(line + "\n")
+	for _, group := range DefaultPresentationKeyMap().FullHelp() {
+		for _, b := range group {
+			if !b.Enabled() {
+				continue
+			}
+			h := b.Help()
+			line := keyStyle.Render(h.Key) + " " + descStyle.Render(h.Desc)
+			sb.WriteString(line + "\n")
+		}
 	}
 
-	content := header + "\n\n" + strings.TrimRight(sb.String(), "\n")
+	footer := lipgloss.NewStyle().
+		Width(modalW - 4).
+		Background(lipgloss.Color("#1F2430")).
+		Foreground(lipgloss.Color("#8B95A5")).
+		Align(lipgloss.Center).
+		Render("press any key to close")
+
+	content := header + "\n\n" + strings.TrimRight(sb.String(), "\n") + "\n\n" + footer
 
 	modalStyle := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
@@ -186,11 +202,4 @@ func solidifyModalBg(box string) string {
 		lines[i] = modalBgAnsi + modalFgAnsi + fixed + "\x1b[0m"
 	}
 	return strings.Join(lines, "\n")
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }
