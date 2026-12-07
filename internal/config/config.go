@@ -19,6 +19,10 @@ const (
 	DefaultTransitionDurationMs = 350
 	MinTransitionDurationMs     = 50
 	MaxTransitionDurationMs     = 2000
+
+	DefaultImageFadeDurationMs = 110
+	MinImageFadeDurationMs     = 50
+	MaxImageFadeDurationMs     = 500
 )
 
 // AppConfig holds user-configurable settings persisted in config.yaml.
@@ -30,11 +34,13 @@ type AppConfig struct {
 	FontPath             string `yaml:"font_path,omitempty"`
 	Transition           string `yaml:"transition,omitempty"`
 	TransitionDurationMs int    `yaml:"transition_duration_ms,omitempty"`
+	ImageFadeDurationMs  *int   `yaml:"image_fade_duration_ms,omitempty"`
 }
 
 // DefaultConfig returns the default application configuration.
 func DefaultConfig() AppConfig {
 	enabled := true
+	fadeMs := DefaultImageFadeDurationMs
 	return AppConfig{
 		Theme:                "",
 		FullScreen:           false,
@@ -43,7 +49,42 @@ func DefaultConfig() AppConfig {
 		FontPath:             "",
 		Transition:           TransitionNone,
 		TransitionDurationMs: DefaultTransitionDurationMs,
+		ImageFadeDurationMs:  &fadeMs,
 	}
+}
+
+// ImageFadeMs returns the overlay image fade-in duration in milliseconds (0 disables fade-in).
+func (c AppConfig) ImageFadeMs() int {
+	if c.ImageFadeDurationMs == nil {
+		return DefaultImageFadeDurationMs
+	}
+	v := *c.ImageFadeDurationMs
+	if v <= 0 {
+		return 0
+	}
+	if v < MinImageFadeDurationMs {
+		return MinImageFadeDurationMs
+	}
+	if v > MaxImageFadeDurationMs {
+		return MaxImageFadeDurationMs
+	}
+	return v
+}
+
+// SetImageFadeMs sets the overlay image fade-in duration in milliseconds (0 disables fade-in).
+func (c *AppConfig) SetImageFadeMs(ms int) {
+	if ms <= 0 {
+		v := 0
+		c.ImageFadeDurationMs = &v
+		return
+	}
+	if ms < MinImageFadeDurationMs {
+		ms = MinImageFadeDurationMs
+	} else if ms > MaxImageFadeDurationMs {
+		ms = MaxImageFadeDurationMs
+	}
+	v := ms
+	c.ImageFadeDurationMs = &v
 }
 
 // HeadingImageEnabled reports whether vector font heading rasterization is enabled (defaults to true).
@@ -97,6 +138,8 @@ func (c AppConfig) Normalized() AppConfig {
 	} else if out.TransitionDurationMs > MaxTransitionDurationMs {
 		out.TransitionDurationMs = MaxTransitionDurationMs
 	}
+	fadeMs := out.ImageFadeMs()
+	out.ImageFadeDurationMs = &fadeMs
 	return out
 }
 

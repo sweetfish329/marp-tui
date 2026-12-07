@@ -20,6 +20,7 @@ func main() {
 		fontFlag               = pflag.String("font", "", "Path to OS font (.ttf/.otf/.ttc) for heading rasterization")
 		transitionFlag         = pflag.String("transition", "", "Slide transition animation (none, fade, slide, slide-vertical)")
 		transitionDurationFlag = pflag.Int("transition-duration", 0, "Slide transition duration in milliseconds (50-2000)")
+		imageFadeFlag          = pflag.Int("image-fade", -1, "Overlay image fade-in duration in milliseconds (0=off, 50-500)")
 		verFlag                = pflag.BoolP("version", "v", false, "Print version and exit")
 	)
 
@@ -73,6 +74,9 @@ func main() {
 	}
 	if *transitionDurationFlag > 0 {
 		appCfg.TransitionDurationMs = *transitionDurationFlag
+	}
+	if *imageFadeFlag >= 0 {
+		appCfg.SetImageFadeMs(*imageFadeFlag)
 	}
 
 	cfg := ui.Config{

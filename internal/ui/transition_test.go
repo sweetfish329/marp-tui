@@ -202,4 +202,10 @@ func TestOverlayFadeInStepsAndCancellation(t *testing.T) {
 	if staleCmd != nil {
 		t.Fatalf("expected stale FlushOverlayMsg generation to be ignored")
 	}
+
+	// Setting ImageFadeMs to 0 disables multi-step fade interval
+	m.appConfig.SetImageFadeMs(0)
+	if iv := m.overlayFadeStepInterval(); iv != 0 {
+		t.Fatalf("expected 0 fade step interval when disabled, got %v", iv)
+	}
 }

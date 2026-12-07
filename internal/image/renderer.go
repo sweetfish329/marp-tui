@@ -89,8 +89,7 @@ func DetectProtocol() Protocol {
 }
 
 // OverlayFadeAlphas defines the intermediate opacity steps painted before the final 100% overlay frame.
-// Uses a gentle ease-out curve (~170ms total across 5 steps + final frame at 34ms interval).
-var OverlayFadeAlphas = []float64{0.12, 0.30, 0.52, 0.72, 0.88}
+var OverlayFadeAlphas = []float64{0.16, 0.40, 0.65, 0.85}
 
 const maxOverlayFadeCacheEntries = 256
 

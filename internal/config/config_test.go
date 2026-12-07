@@ -14,7 +14,7 @@ func TestLoadSaveConfigRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected missing config to return defaults, got err: %v", err)
 	}
-	if def.Protocol != "auto" || !def.HeadingImageEnabled() || def.Theme != "" || def.Transition != TransitionNone || def.TransitionDurationMs != DefaultTransitionDurationMs {
+	if def.Protocol != "auto" || !def.HeadingImageEnabled() || def.Theme != "" || def.Transition != TransitionNone || def.TransitionDurationMs != DefaultTransitionDurationMs || def.ImageFadeMs() != DefaultImageFadeDurationMs {
 		t.Fatalf("unexpected defaults: %+v", def)
 	}
 
@@ -27,6 +27,7 @@ func TestLoadSaveConfigRoundTrip(t *testing.T) {
 	want.FontPath = `C:\Windows\Fonts\YuGothB.ttc`
 	want.Transition = TransitionSlideVertical
 	want.TransitionDurationMs = 500
+	want.SetImageFadeMs(0)
 
 	if err := SaveTo(cfgPath, want); err != nil {
 		t.Fatalf("SaveTo failed: %v", err)
@@ -36,7 +37,7 @@ func TestLoadSaveConfigRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFrom failed: %v", err)
 	}
-	if got.Theme != "gaia" || !got.FullScreen || got.Protocol != "sixel" || got.HeadingImageEnabled() || got.FontPath != want.FontPath || got.Transition != TransitionSlideVertical || got.TransitionDurationMs != 500 {
+	if got.Theme != "gaia" || !got.FullScreen || got.Protocol != "sixel" || got.HeadingImageEnabled() || got.FontPath != want.FontPath || got.Transition != TransitionSlideVertical || got.TransitionDurationMs != 500 || got.ImageFadeMs() != 0 {
 		t.Fatalf("round-trip mismatch:\nwant: %+v\ngot:  %+v", want, got)
 	}
 }

@@ -18,6 +18,7 @@ const (
 	cfgRowLayout
 	cfgRowTransition
 	cfgRowTransitionDuration
+	cfgRowImageFade
 	cfgRowProtocol
 	cfgRowHeadingImage
 	cfgRowHeadingFont
@@ -160,6 +161,10 @@ func renderMainConfigModal(state ConfigModalState, cfg config.AppConfig, width, 
 	normCfg := cfg.Normalized()
 	transitionVal := normCfg.Transition
 	durationVal := fmt.Sprintf("%dms", normCfg.TransitionDurationMs)
+	imageFadeVal := "off"
+	if fadeMs := normCfg.ImageFadeMs(); fadeMs > 0 {
+		imageFadeVal = fmt.Sprintf("%dms", fadeMs)
+	}
 	protoVal := cfg.Protocol
 	if protoVal == "" {
 		protoVal = "auto"
@@ -180,6 +185,7 @@ func renderMainConfigModal(state ConfigModalState, cfg config.AppConfig, width, 
 		{label: "Layout", value: "< " + layoutVal + " >", hint: "16:9 card or fullscreen"},
 		{label: "Transition", value: "< " + transitionVal + " >", hint: "none / fade / slide / slide-vertical"},
 		{label: "Duration", value: "< " + durationVal + " >", hint: "150 / 250 / 350 / 500 / 700 / 1000 ms"},
+		{label: "Image Fade", value: "< " + imageFadeVal + " >", hint: "off / 80 / 110 / 150 / 200 / 300 ms"},
 		{label: "Protocol", value: "< " + protoVal + " >", hint: "auto / sixel / kitty / iterm2 / halfblock"},
 		{label: "Heading Image", value: "< " + headingImgVal + " >", hint: "Render H1-H3 headings with vector font"},
 		{label: "Heading Font", value: fontVal + "  >", hint: "Press Enter to select an OS font"},

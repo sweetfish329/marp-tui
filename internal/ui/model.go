@@ -35,7 +35,18 @@ type FlushOverlayMsg struct {
 	Fade bool
 }
 
-const overlayFadeInterval = 34 * time.Millisecond
+func (m *Model) overlayFadeStepInterval() time.Duration {
+	fadeMs := m.appConfig.ImageFadeMs()
+	steps := len(image.OverlayFadeAlphas)
+	if fadeMs <= 0 || steps <= 0 {
+		return 0
+	}
+	perStep := fadeMs / steps
+	if perStep < 15 {
+		perStep = 15
+	}
+	return time.Duration(perStep) * time.Millisecond
+}
 
 // ViewMode represents the active screen mode of the application.
 type ViewMode int
@@ -327,6 +338,7 @@ func (m *Model) prewarmSlidesCmd() tea.Cmd {
 	curIdx := m.currentIndex
 	sr := m.slideRenderer
 	imgR := m.imgRenderer
+	fadeEnabled := m.appConfig.ImageFadeMs() > 0
 	w := m.width
 	full := m.fullScreen
 	themeOvr := m.themeOverride
@@ -356,7 +368,7 @@ func (m *Model) prewarmSlidesCmd() tea.Cmd {
 				defer wg.Done()
 				for s := range jobs {
 					_, overlays := sr.RenderSlideWithOverlays(s, total, w, slideH, full, themeOvr)
-					if imgR != nil && imgR.IsOverlayProtocol() {
+					if fadeEnabled && imgR != nil && imgR.IsOverlayProtocol() {
 						for _, ov := range overlays {
 							imgR.PrewarmOverlayFade(ov.Seq)
 						}
@@ -525,7 +537,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		proto := m.imgRenderer.GetProtocol()
-		if msg.Fade && len(m.pendingOverlays) > 0 && msg.Step < len(image.OverlayFadeAlphas) {
+		fadeInterval := m.overlayFadeStepInterval()
+		if msg.Fade && fadeInterval > 0 && len(m.pendingOverlays) > 0 && msg.Step < len(image.OverlayFadeAlphas) {
 			fadedOverlays := make([]renderer.GraphicOverlay, len(m.pendingOverlays))
 			hasAnyFade := false
 			for i, ov := range m.pendingOverlays {
@@ -539,7 +552,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				seq := renderer.FormatOverlaySequence(fadedOverlays, proto)
 				nextGen := msg.Gen
 				nextStep := msg.Step + 1
-				nextCmd := tea.Tick(overlayFadeInterval, func(time.Time) tea.Msg {
+				nextCmd := tea.Tick(fadeInterval, func(time.Time) tea.Msg {
 					return FlushOverlayMsg{Gen: nextGen, Step: nextStep, Fade: true}
 				})
 				if seq != "" {
@@ -862,6 +875,25 @@ func (m *Model) applyConfigRowAction(delta int) {
 		m.appConfig.TransitionDurationMs = presets[(idx+delta+len(presets))%len(presets)]
 		m.configModal.dirty = true
 
+	case cfgRowImageFade:
+		presets := []int{0, 80, 110, 150, 200, 300}
+		cur := m.appConfig.ImageFadeMs()
+		idx := 0
+		bestDiff := 1 << 30
+		for i, ms := range presets {
+			diff := cur - ms
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff < bestDiff {
+				bestDiff = diff
+				idx = i
+			}
+		}
+		m.appConfig.SetImageFadeMs(presets[(idx+delta+len(presets))%len(presets)])
+		m.lastPrewarmKey = ""
+		m.configModal.dirty = true
+
 	case cfgRowProtocol:
 		protos := []string{"auto", "sixel", "kitty", "iterm2", "halfblock"}
 		idx := 0
@@ -1123,7 +1155,7 @@ func (m *Model) startTransitionCmd(prevFrame string, dir int) tea.Cmd {
 
 	// Pre-render the target slide overlays and cell-only frame BEFORE starting the transition.
 	_, finalOverlays := m.renderCurrentSlideCellFrame()
-	if m.imgRenderer != nil && m.imgRenderer.IsOverlayProtocol() && len(finalOverlays) > 0 {
+	if m.appConfig.ImageFadeMs() > 0 && m.imgRenderer != nil && m.imgRenderer.IsOverlayProtocol() && len(finalOverlays) > 0 {
 		imgR := m.imgRenderer
 		ovCopy := make([]renderer.GraphicOverlay, len(finalOverlays))
 		copy(ovCopy, finalOverlays)
