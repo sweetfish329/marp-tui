@@ -17,6 +17,7 @@ import (
 type SlideRenderer struct {
 	imgRenderer          *image.ImageRenderer
 	matchHeadingImageBox bool
+	placeholderImages    bool
 }
 
 // NewSlideRenderer creates a new SlideRenderer.
@@ -76,12 +77,14 @@ func (sr *SlideRenderer) RenderSlideWithOverlays(slide *parser.Slide, totalPages
 }
 
 // RenderSlideCellOnly renders the complete slide purely into terminal cells (crisp text headings
-// vertically padded to match vector heading image height, plus HalfBlock images) so transitions
-// animate cleanly without coarse block text or vertical layout shifts.
+// vertically padded to match vector heading image height, plus blank layout-accurate space for
+// pixel-layer images) so transitions animate cleanly without coarse HalfBlock flicker and all
+// images fade in uniformly once the transition settles.
 func (sr *SlideRenderer) RenderSlideCellOnly(slide *parser.Slide, totalPages int, termW, termH int, fullScreen bool, themeOverride string, fragmentStep int) string {
 	if sr.imgRenderer != nil && sr.imgRenderer.IsOverlayProtocol() {
-		cellSR := NewSlideRenderer(sr.imgRenderer.CloneHalfBlock())
+		cellSR := NewSlideRenderer(sr.imgRenderer)
 		cellSR.matchHeadingImageBox = true
+		cellSR.placeholderImages = true
 		out, _ := cellSR.RenderSlideWithStep(slide, totalPages, termW, termH, fullScreen, themeOverride, fragmentStep)
 		return out
 	}
@@ -240,7 +243,7 @@ func (sr *SlideRenderer) RenderSlideWithStep(slide *parser.Slide, totalPages int
 		contentEndRow := slideH - 2
 		contentH := max(1, contentEndRow-contentStartRow)
 
-		bodyLines := renderSlideBodyLines(pal, sr.imgRenderer, slide, textW, contentH, isLead, fragmentStep, sr.matchHeadingImageBox)
+		bodyLines := renderSlideBodyLines(pal, sr.imgRenderer, slide, textW, contentH, isLead, fragmentStep, sr.matchHeadingImageBox, sr.placeholderImages)
 
 		startR := computeVerticalStart(len(bodyLines), contentH, isLead, isUncover, pal.CenterContent)
 		for i := 0; i < len(bodyLines) && (startR+i) < contentH; i++ {
@@ -314,7 +317,7 @@ func (sr *SlideRenderer) RenderSlideWithStep(slide *parser.Slide, totalPages int
 		if textW < 20 {
 			textW = 20
 		}
-		bodyLines := renderSlideBodyLines(pal, sr.imgRenderer, slide, textW, contentH, isLead, fragmentStep, sr.matchHeadingImageBox)
+		bodyLines := renderSlideBodyLines(pal, sr.imgRenderer, slide, textW, contentH, isLead, fragmentStep, sr.matchHeadingImageBox, sr.placeholderImages)
 
 		startR := computeVerticalStart(len(bodyLines), contentH, isLead, isUncover, pal.CenterContent)
 
@@ -816,7 +819,7 @@ func effectivePageNumber(slide *parser.Slide) int {
 // Multiple images are arranged horizontally by default, or vertically when any image has Vertical set.
 func (sr *SlideRenderer) renderBgImagePane(imgs []parser.BgImage, paneW, paneH int, bgHex string) []string {
 	rows := make([]string, paneH)
-	if sr.imgRenderer == nil || len(imgs) == 0 || paneW <= 0 || paneH <= 0 {
+	if sr.placeholderImages || sr.imgRenderer == nil || len(imgs) == 0 || paneW <= 0 || paneH <= 0 {
 		return rows
 	}
 
@@ -913,11 +916,12 @@ func (sr *SlideRenderer) renderBgImagePane(imgs []parser.BgImage, paneW, paneH i
 	return rows
 }
 
-func renderSlideBodyLines(pal theme.Palette, imgR *image.ImageRenderer, slide *parser.Slide, textW, contentH int, isLead bool, fragmentStep int, matchHeadingImageBox bool) []string {
+func renderSlideBodyLines(pal theme.Palette, imgR *image.ImageRenderer, slide *parser.Slide, textW, contentH int, isLead bool, fragmentStep int, matchHeadingImageBox, placeholderImages bool) []string {
 	mdRenderer := NewMarkdownRenderer(pal, imgR, textW, isLead)
 	mdRenderer.SetHeight(contentH)
 	mdRenderer.SetFragmentStep(fragmentStep)
 	mdRenderer.SetMatchHeadingImageBox(matchHeadingImageBox)
+	mdRenderer.SetPlaceholderImages(placeholderImages)
 	mdRenderer.SetFitHeadings(slide.FitHeadings)
 	bodyText := mdRenderer.RenderNode(slide.AST, slide.Source)
 	lines := strings.Split(bodyText, "\n")

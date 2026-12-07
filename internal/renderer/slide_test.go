@@ -590,4 +590,21 @@ Line1<br>Line2 <mark>Marked</mark> H<sub>2</sub>O x<sup>2</sup> <span style="col
 	if len(overlaysFullBg) != 1 {
 		t.Errorf("expected 1 full-slide background overlay on image-only slide, got %d", len(overlaysFullBg))
 	}
+
+	// Cell-only transition frames for overlay protocols should reserve blank layout space
+	// (no coarse HalfBlock ▀ mosaic) so regular images fade in cleanly alongside heading images.
+	cellMulti := srKitty.RenderSlideCellOnly(slides[1], len(slides), 100, 32, false, "", -1)
+	if strings.Contains(cellMulti, "\x1b_G") {
+		t.Errorf("expected cell-only frame not to embed raw Kitty sequences")
+	}
+	if !strings.Contains(cellMulti, "Multi Bg Slide") {
+		t.Errorf("expected cell-only frame to retain text heading")
+	}
+	// Stage rows (excluding bottom drop shadow line) should not contain HalfBlock mosaic cells
+	cellLines := strings.Split(cellMulti, "\n")
+	for i := 0; i < len(cellLines)-2; i++ {
+		if strings.Contains(cellLines[i], "▀") {
+			t.Errorf("expected no HalfBlock mosaic in cell-only slide body row %d during overlay transition", i)
+		}
+	}
 }

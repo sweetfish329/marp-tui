@@ -27,9 +27,15 @@ type ClearReloadMsg struct{}
 
 // FlushOverlayMsg triggers post-flush pixel-layer graphic rendering (Sixel, Kitty, iTerm2)
 // once Bubble Tea's cell renderer has finished painting the slide background cells.
+// When Fade is true, intermediate opacity frames (Step 0..len(OverlayFadeAlphas)-1) are painted
+// before the final 100% frame to eliminate abrupt pop-in.
 type FlushOverlayMsg struct {
-	Gen uint64
+	Gen  uint64
+	Step int
+	Fade bool
 }
+
+const overlayFadeInterval = 34 * time.Millisecond
 
 // ViewMode represents the active screen mode of the application.
 type ViewMode int
@@ -215,6 +221,7 @@ func (m *Model) loadFile(filePath string) error {
 		imgR.UpgradeAutoProtocol(m.detectedAutoProto)
 	}
 	slideR := renderer.NewSlideRenderer(imgR)
+	renderer.ClearHeadingRenderCache()
 
 	w, err := watcher.NewFileWatcher(filePath)
 	if err != nil {
@@ -259,16 +266,22 @@ func probeTerminalCmd() tea.Cmd {
 	return tea.Raw("\x1b[16t\x1b[14t\x1b[c")
 }
 
-// scheduleOverlayCmd schedules a post-flush graphic overlay pass after Bubble Tea's 60fps
-// cell renderer finishes painting the underlying slide background cells.
+// scheduleOverlayCmd schedules a post-flush graphic overlay fade-in pass after Bubble Tea's
+// 60fps cell renderer finishes painting the underlying slide background cells.
 func (m *Model) scheduleOverlayCmd() tea.Cmd {
+	return m.scheduleOverlayWithFadeCmd(true)
+}
+
+// scheduleOverlayWithFadeCmd schedules a post-flush overlay draw, optionally fading in
+// pixel-layer images over a short multi-step sequence.
+func (m *Model) scheduleOverlayWithFadeCmd(fade bool) tea.Cmd {
 	if m.quitting {
 		return nil
 	}
 	m.overlayGen++
 	gen := m.overlayGen
 	return tea.Tick(25*time.Millisecond, func(time.Time) tea.Msg {
-		return FlushOverlayMsg{Gen: gen}
+		return FlushOverlayMsg{Gen: gen, Step: 0, Fade: fade}
 	})
 }
 
@@ -313,6 +326,7 @@ func (m *Model) prewarmSlidesCmd() tea.Cmd {
 	copy(slides, m.slides)
 	curIdx := m.currentIndex
 	sr := m.slideRenderer
+	imgR := m.imgRenderer
 	w := m.width
 	full := m.fullScreen
 	themeOvr := m.themeOverride
@@ -321,7 +335,10 @@ func (m *Model) prewarmSlidesCmd() tea.Cmd {
 	return func() tea.Msg {
 		workers := min(4, max(1, runtime.NumCPU()))
 		jobs := make(chan *parser.Slide, len(slides))
-		// Prioritize slides near currentIndex first
+		// Prioritize current and nearby slides first
+		if curIdx >= 0 && curIdx < len(slides) {
+			jobs <- slides[curIdx]
+		}
 		for offset := 1; offset < len(slides); offset++ {
 			if idx := curIdx + offset; idx < len(slides) {
 				jobs <- slides[idx]
@@ -338,7 +355,12 @@ func (m *Model) prewarmSlidesCmd() tea.Cmd {
 			go func() {
 				defer wg.Done()
 				for s := range jobs {
-					_, _ = sr.RenderSlideWithOverlays(s, total, w, slideH, full, themeOvr)
+					_, overlays := sr.RenderSlideWithOverlays(s, total, w, slideH, full, themeOvr)
+					if imgR != nil && imgR.IsOverlayProtocol() {
+						for _, ov := range overlays {
+							imgR.PrewarmOverlayFade(ov.Seq)
+						}
+					}
 					_ = sr.RenderSlideCellOnly(s, total, w, slideH, full, themeOvr, -1)
 				}
 			}()
@@ -349,13 +371,23 @@ func (m *Model) prewarmSlidesCmd() tea.Cmd {
 }
 
 // refreshSlideCmd clears any stale pixel-layer graphics (Sixel/Kitty/iTerm2) and schedules
-// a synchronized post-render overlay draw once the new slide cells are flushed.
+// a synchronized post-render overlay draw with fade-in once the new slide cells are flushed.
 func (m *Model) refreshSlideCmd() tea.Cmd {
+	return m.refreshSlideWithFadeCmd(true)
+}
+
+// refreshSlideImmediateCmd refreshes overlays without fade-in (used for in-slide fragment steps
+// where headings remain unchanged).
+func (m *Model) refreshSlideImmediateCmd() tea.Cmd {
+	return m.refreshSlideWithFadeCmd(false)
+}
+
+func (m *Model) refreshSlideWithFadeCmd(fade bool) tea.Cmd {
 	if m.imgRenderer != nil && m.imgRenderer.IsOverlayProtocol() {
 		if m.imgRenderer.GetProtocol() == image.ProtocolKitty {
-			return tea.Batch(tea.Raw(kittyClearAllSeq), tea.ClearScreen, m.scheduleOverlayCmd())
+			return tea.Batch(tea.Raw(kittyClearAllSeq), tea.ClearScreen, m.scheduleOverlayWithFadeCmd(fade))
 		}
-		return tea.Batch(tea.ClearScreen, m.scheduleOverlayCmd())
+		return tea.Batch(tea.ClearScreen, m.scheduleOverlayWithFadeCmd(fade))
 	}
 	return nil
 }
@@ -492,7 +524,31 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.mode != ModePresentation || m.showHelp || m.showOverview || m.configModal.open || m.imgRenderer == nil || !m.imgRenderer.IsOverlayProtocol() {
 			return m, nil
 		}
-		seq := renderer.FormatOverlaySequence(m.pendingOverlays, m.imgRenderer.GetProtocol())
+		proto := m.imgRenderer.GetProtocol()
+		if msg.Fade && len(m.pendingOverlays) > 0 && msg.Step < len(image.OverlayFadeAlphas) {
+			fadedOverlays := make([]renderer.GraphicOverlay, len(m.pendingOverlays))
+			hasAnyFade := false
+			for i, ov := range m.pendingOverlays {
+				fadedOverlays[i] = ov
+				if fadeSeqs := m.imgRenderer.BuildOverlayFadeSeqs(ov.Seq); msg.Step < len(fadeSeqs) && fadeSeqs[msg.Step] != "" {
+					fadedOverlays[i].Seq = fadeSeqs[msg.Step]
+					hasAnyFade = true
+				}
+			}
+			if hasAnyFade {
+				seq := renderer.FormatOverlaySequence(fadedOverlays, proto)
+				nextGen := msg.Gen
+				nextStep := msg.Step + 1
+				nextCmd := tea.Tick(overlayFadeInterval, func(time.Time) tea.Msg {
+					return FlushOverlayMsg{Gen: nextGen, Step: nextStep, Fade: true}
+				})
+				if seq != "" {
+					return m, tea.Batch(tea.Raw(seq), nextCmd)
+				}
+				return m, nextCmd
+			}
+		}
+		seq := renderer.FormatOverlaySequence(m.pendingOverlays, proto)
 		if seq == "" {
 			return m, nil
 		}
@@ -1067,6 +1123,16 @@ func (m *Model) startTransitionCmd(prevFrame string, dir int) tea.Cmd {
 
 	// Pre-render the target slide overlays and cell-only frame BEFORE starting the transition.
 	_, finalOverlays := m.renderCurrentSlideCellFrame()
+	if m.imgRenderer != nil && m.imgRenderer.IsOverlayProtocol() && len(finalOverlays) > 0 {
+		imgR := m.imgRenderer
+		ovCopy := make([]renderer.GraphicOverlay, len(finalOverlays))
+		copy(ovCopy, finalOverlays)
+		go func() {
+			for _, ov := range ovCopy {
+				imgR.PrewarmOverlayFade(ov.Seq)
+			}
+		}()
+	}
 	toFrame := m.renderCurrentSlideCellOnly()
 	steps, interval := computeTransitionTiming(durationMs)
 
@@ -1109,7 +1175,7 @@ func (m *Model) stepNextSlide() tea.Cmd {
 		return m.startTransitionCmd(prevFrame, +1)
 	}
 	m.transition.cancel()
-	return m.refreshSlideCmd()
+	return m.refreshSlideImmediateCmd()
 }
 
 func (m *Model) stepPrevSlide() tea.Cmd {
@@ -1127,7 +1193,7 @@ func (m *Model) stepPrevSlide() tea.Cmd {
 		return m.startTransitionCmd(prevFrame, -1)
 	}
 	m.transition.cancel()
-	return m.refreshSlideCmd()
+	return m.refreshSlideImmediateCmd()
 }
 
 func (m *Model) jumpToSlide(targetIdx int) tea.Cmd {
@@ -1212,6 +1278,7 @@ func (m *Model) reloadFile() {
 	if m.imgRenderer != nil {
 		m.imgRenderer.ClearCache()
 	}
+	renderer.ClearHeadingRenderCache()
 	m.slides = slides
 	if m.currentIndex >= len(m.slides) {
 		m.currentIndex = len(m.slides) - 1

@@ -2,6 +2,7 @@ package image
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"image"
@@ -87,28 +88,46 @@ func DetectProtocol() Protocol {
 	return ProtocolHalfBlock
 }
 
+// OverlayFadeAlphas defines the intermediate opacity steps painted before the final 100% overlay frame.
+// Uses a gentle ease-out curve (~170ms total across 5 steps + final frame at 34ms interval).
+var OverlayFadeAlphas = []float64{0.12, 0.30, 0.52, 0.72, 0.88}
+
+const maxOverlayFadeCacheEntries = 256
+
+type overlaySource struct {
+	img       image.Image
+	maxCellsW int
+	maxCellsH int
+	bgHex     string
+	proto     Protocol
+}
+
 // ImageRenderer handles loading, resizing, and rendering images for the terminal.
 type ImageRenderer struct {
-	baseDir  string
-	protocol Protocol
-	autoMode bool
-	cellPxW  int
-	cellPxH  int
-	cache    map[string]string
-	imgCache map[string]image.Image
-	mu       sync.RWMutex
-	client   *http.Client
+	baseDir          string
+	protocol         Protocol
+	autoMode         bool
+	cellPxW          int
+	cellPxH          int
+	cache            map[string]string
+	imgCache         map[string]image.Image
+	overlaySources   map[[32]byte]overlaySource
+	overlayFadeCache map[[32]byte][]string
+	mu               sync.RWMutex
+	client           *http.Client
 }
 
 func newImageRenderer(baseDir string, proto Protocol, autoMode bool) *ImageRenderer {
 	return &ImageRenderer{
-		baseDir:  baseDir,
-		protocol: proto,
-		autoMode: autoMode,
-		cellPxW:  defaultCellPxW,
-		cellPxH:  defaultCellPxH,
-		cache:    make(map[string]string),
-		imgCache: make(map[string]image.Image),
+		baseDir:          baseDir,
+		protocol:         proto,
+		autoMode:         autoMode,
+		cellPxW:          defaultCellPxW,
+		cellPxH:          defaultCellPxH,
+		cache:            make(map[string]string),
+		imgCache:         make(map[string]image.Image),
+		overlaySources:   make(map[[32]byte]overlaySource),
+		overlayFadeCache: make(map[[32]byte][]string),
 		client: &http.Client{
 			Timeout: 5 * time.Second,
 		},
@@ -125,28 +144,6 @@ func NewImageRendererWithProtocol(baseDir string, proto Protocol) *ImageRenderer
 	return newImageRenderer(baseDir, proto, false)
 }
 
-// CloneHalfBlock returns a lightweight HalfBlock-mode copy that reuses decoded images
-// from r's image cache for fast cell-only rendering (e.g., slide transitions).
-func (r *ImageRenderer) CloneHalfBlock() *ImageRenderer {
-	if r == nil {
-		return nil
-	}
-	r.mu.RLock()
-	baseDir := r.baseDir
-	cellW, cellH := r.cellPxW, r.cellPxH
-	imgCopy := make(map[string]image.Image, len(r.imgCache))
-	for k, v := range r.imgCache {
-		imgCopy[k] = v
-	}
-	r.mu.RUnlock()
-
-	clone := newImageRenderer(baseDir, ProtocolHalfBlock, false)
-	clone.cellPxW = cellW
-	clone.cellPxH = cellH
-	clone.imgCache = imgCopy
-	return clone
-}
-
 // UpgradeAutoProtocol upgrades the protocol when a terminal capability query confirms support.
 func (r *ImageRenderer) UpgradeAutoProtocol(proto Protocol) bool {
 	r.mu.Lock()
@@ -156,6 +153,8 @@ func (r *ImageRenderer) UpgradeAutoProtocol(proto Protocol) bool {
 	}
 	r.protocol = proto
 	r.cache = make(map[string]string)
+	r.overlaySources = make(map[[32]byte]overlaySource)
+	r.overlayFadeCache = make(map[[32]byte][]string)
 	return true
 }
 
@@ -185,6 +184,8 @@ func (r *ImageRenderer) SetProtocolMode(mode string) bool {
 	r.autoMode = nextAuto
 	if changed {
 		r.cache = make(map[string]string)
+		r.overlaySources = make(map[[32]byte]overlaySource)
+		r.overlayFadeCache = make(map[[32]byte][]string)
 	}
 	return changed
 }
@@ -217,6 +218,8 @@ func (r *ImageRenderer) SetCellSize(pxW, pxH int) bool {
 	r.cellPxW = pxW
 	r.cellPxH = pxH
 	r.cache = make(map[string]string)
+	r.overlaySources = make(map[[32]byte]overlaySource)
+	r.overlayFadeCache = make(map[[32]byte][]string)
 	return true
 }
 
@@ -320,6 +323,8 @@ func (r *ImageRenderer) ClearCache() {
 	r.mu.Lock()
 	r.cache = make(map[string]string)
 	r.imgCache = make(map[string]image.Image)
+	r.overlaySources = make(map[[32]byte]overlaySource)
+	r.overlayFadeCache = make(map[[32]byte][]string)
 	r.mu.Unlock()
 }
 
@@ -398,6 +403,23 @@ func (r *ImageRenderer) fitImageCells(srcW, srcH, maxCellsW, maxCellsH int, prot
 	return usedW, usedH
 }
 
+// MeasureFittedCells returns the exact occupied terminal cell dimensions (usedW, usedH)
+// that RenderFittedWithFilter will occupy for imgURL inside maxCellsW x maxCellsH,
+// without encoding any terminal graphics sequences.
+func (r *ImageRenderer) MeasureFittedCells(imgURL string, maxCellsW, maxCellsH int) (int, int, error) {
+	if maxCellsW <= 0 || maxCellsH <= 0 {
+		return 0, 0, nil
+	}
+	img, err := r.loadImage(imgURL)
+	if err != nil {
+		return maxCellsW, maxCellsH, err
+	}
+	proto := r.GetProtocol()
+	bounds := img.Bounds()
+	usedW, usedH := r.fitImageCells(bounds.Dx(), bounds.Dy(), maxCellsW, maxCellsH, proto)
+	return usedW, usedH, nil
+}
+
 // RenderFitted renders an image preserving its aspect ratio inside maxCellsW x maxCellsH,
 // returning the rendered escape sequence along with the exact occupied cell width and height.
 func (r *ImageRenderer) RenderFitted(imgURL string, maxCellsW, maxCellsH int, bgHex string) (string, int, int, error) {
@@ -454,7 +476,7 @@ func (r *ImageRenderer) RenderImage(img image.Image, maxCellsW, maxCellsH int, b
 	return rendered, nil
 }
 
-func (r *ImageRenderer) renderByProtocol(img image.Image, maxCellsW, maxCellsH int, bgHex string, proto Protocol) string {
+func (r *ImageRenderer) encodeByProtocol(img image.Image, maxCellsW, maxCellsH int, bgHex string, proto Protocol) string {
 	switch proto {
 	case ProtocolKitty:
 		return r.renderKitty(img, maxCellsW, maxCellsH)
@@ -465,6 +487,134 @@ func (r *ImageRenderer) renderByProtocol(img image.Image, maxCellsW, maxCellsH i
 	default:
 		return r.renderHalfBlock(img, maxCellsW, maxCellsH, bgHex)
 	}
+}
+
+func (r *ImageRenderer) renderByProtocol(img image.Image, maxCellsW, maxCellsH int, bgHex string, proto Protocol) string {
+	rendered := r.encodeByProtocol(img, maxCellsW, maxCellsH, bgHex, proto)
+	if rendered != "" && (proto == ProtocolKitty || proto == ProtocolITerm2 || proto == ProtocolSixel) {
+		r.registerOverlaySource(rendered, img, maxCellsW, maxCellsH, bgHex, proto)
+	}
+	return rendered
+}
+
+func (r *ImageRenderer) registerOverlaySource(rendered string, img image.Image, maxCellsW, maxCellsH int, bgHex string, proto Protocol) {
+	if img == nil || rendered == "" {
+		return
+	}
+	// Store a size-bounded image copy so subsequent fade-in frame generation stays fast and lightweight.
+	cellW, cellH := r.GetCellSize()
+	boundW := min(maxPixelWidth, max(1, maxCellsW*cellW))
+	boundH := min(maxPixelHeight, max(1, maxCellsH*cellH))
+	if proto != ProtocolSixel {
+		boundW = min(maxPixelWidth, boundW*2)
+		boundH = min(maxPixelHeight, boundH*2)
+	}
+	storedImg := r.scaleDownIfNeeded(img, boundW, boundH)
+	key := sha256.Sum256([]byte(rendered))
+
+	r.mu.Lock()
+	if len(r.overlaySources) >= maxOverlayFadeCacheEntries {
+		r.overlaySources = make(map[[32]byte]overlaySource)
+		r.overlayFadeCache = make(map[[32]byte][]string)
+	}
+	r.overlaySources[key] = overlaySource{
+		img:       storedImg,
+		maxCellsW: maxCellsW,
+		maxCellsH: maxCellsH,
+		bgHex:     bgHex,
+		proto:     proto,
+	}
+	r.mu.Unlock()
+}
+
+// BuildOverlayFadeSeqs returns cached intermediate fade-in graphic sequences (one per OverlayFadeAlphas entry)
+// for a rendered pixel-layer overlay sequence. Returns nil if the sequence has no recorded source.
+func (r *ImageRenderer) BuildOverlayFadeSeqs(finalSeq string) []string {
+	if r == nil || finalSeq == "" {
+		return nil
+	}
+	key := sha256.Sum256([]byte(finalSeq))
+
+	r.mu.RLock()
+	if cached, ok := r.overlayFadeCache[key]; ok {
+		r.mu.RUnlock()
+		return cached
+	}
+	src, hasSrc := r.overlaySources[key]
+	r.mu.RUnlock()
+
+	if !hasSrc || src.img == nil {
+		return nil
+	}
+
+	frames := make([]string, len(OverlayFadeAlphas))
+	for i, alpha := range OverlayFadeAlphas {
+		faded := fadeOverlayImage(src.img, alpha, src.bgHex, src.proto)
+		frames[i] = r.encodeByProtocol(faded, src.maxCellsW, src.maxCellsH, src.bgHex, src.proto)
+	}
+
+	r.mu.Lock()
+	if len(r.overlayFadeCache) >= maxOverlayFadeCacheEntries {
+		r.overlayFadeCache = make(map[[32]byte][]string)
+	}
+	r.overlayFadeCache[key] = frames
+	r.mu.Unlock()
+
+	return frames
+}
+
+// PrewarmOverlayFade eagerly generates and caches fade-in frames for a rendered overlay sequence.
+func (r *ImageRenderer) PrewarmOverlayFade(finalSeq string) {
+	_ = r.BuildOverlayFadeSeqs(finalSeq)
+}
+
+// fadeOverlayImage produces an intermediate fade-in image at opacity alpha (0..1):
+//   - Sixel / iTerm2: keeps transparent pixels (A < 28) untouched and blends visible pixels
+//     linearly from bgHex toward their final anti-aliased color (identical pixel mask, clean overwrite).
+//   - Kitty: scales premultiplied RGBA alpha directly for true PNG alpha fade-in (Kitty clears prior frame atomically).
+func fadeOverlayImage(src image.Image, alpha float64, bgHex string, proto Protocol) image.Image {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return src
+	}
+	alpha = min(1.0, max(0.0, alpha))
+
+	rgba := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.Draw(rgba, rgba.Bounds(), src, b.Min, draw.Src)
+	pix := rgba.Pix
+
+	if proto == ProtocolSixel || proto == ProtocolITerm2 {
+		bgCol := parseHex(bgHex)
+		bgR, bgG, bgB := float64(bgCol.R), float64(bgCol.G), float64(bgCol.B)
+		invA := 1.0 - alpha
+		for i := 0; i < len(pix); i += 4 {
+			a := pix[i+3]
+			if a < 28 {
+				pix[i], pix[i+1], pix[i+2], pix[i+3] = 0, 0, 0, 0
+				continue
+			}
+			c := color.RGBA{R: pix[i], G: pix[i+1], B: pix[i+2], A: a}
+			fr, fg, fb := blendAlpha(c, bgCol)
+			pix[i] = uint8(min(255.0, max(0.0, float64(fr)*alpha+bgR*invA+0.5)))
+			pix[i+1] = uint8(min(255.0, max(0.0, float64(fg)*alpha+bgG*invA+0.5)))
+			pix[i+2] = uint8(min(255.0, max(0.0, float64(fb)*alpha+bgB*invA+0.5)))
+			pix[i+3] = 255
+		}
+		return rgba
+	}
+
+	// Kitty / iTerm2: premultiplied RGBA alpha scaling for native PNG alpha fade-in
+	for i := 0; i < len(pix); i += 4 {
+		if pix[i+3] == 0 {
+			continue
+		}
+		pix[i] = uint8(min(255.0, max(0.0, float64(pix[i])*alpha+0.5)))
+		pix[i+1] = uint8(min(255.0, max(0.0, float64(pix[i+1])*alpha+0.5)))
+		pix[i+2] = uint8(min(255.0, max(0.0, float64(pix[i+2])*alpha+0.5)))
+		pix[i+3] = uint8(min(255.0, max(0.0, float64(pix[i+3])*alpha+0.5)))
+	}
+	return rgba
 }
 
 // RenderCover renders an image cropped to completely fill the target area (Cover mode).

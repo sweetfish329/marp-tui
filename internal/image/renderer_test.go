@@ -210,3 +210,57 @@ func TestApplyExtendedImageFilters(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildOverlayFadeSeqsSixelAndKitty(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 24, 12))
+	for y := 0; y < 12; y++ {
+		for x := 4; x < 20; x++ {
+			src.SetRGBA(x, y, color.RGBA{R: 240, G: 80, B: 40, A: 255})
+		}
+	}
+
+	// 1. Sixel fade-in frames keep P2=1 transparency header and blend progressively from background
+	rSixel := NewImageRendererWithProtocol(".", ProtocolSixel)
+	rSixel.SetCellSize(10, 20)
+	finalSixel, err := rSixel.RenderImage(src, 4, 1, "#102030")
+	if err != nil || finalSixel == "" {
+		t.Fatalf("expected valid Sixel sequence, err=%v", err)
+	}
+	fadeSixel := rSixel.BuildOverlayFadeSeqs(finalSixel)
+	if len(fadeSixel) != len(OverlayFadeAlphas) {
+		t.Fatalf("expected %d Sixel fade frames, got %d", len(OverlayFadeAlphas), len(fadeSixel))
+	}
+	for i, seq := range fadeSixel {
+		if !strings.HasPrefix(seq, "\x1bP0;1") {
+			t.Errorf("fade step %d should preserve Sixel P2=1 header, got %q", i, seq[:min(20, len(seq))])
+		}
+		if seq == finalSixel {
+			t.Errorf("fade step %d should differ from final 100%% Sixel frame", i)
+		}
+	}
+	// Cached lookup should return identical frames
+	fadeSixelCached := rSixel.BuildOverlayFadeSeqs(finalSixel)
+	if len(fadeSixelCached) != len(fadeSixel) || fadeSixelCached[0] != fadeSixel[0] {
+		t.Errorf("expected cached Sixel fade frames to match")
+	}
+
+	// 2. Kitty fade-in frames emit valid Kitty APC sequences with scaled alpha
+	rKitty := NewImageRendererWithProtocol(".", ProtocolKitty)
+	rKitty.SetCellSize(10, 20)
+	finalKitty, err := rKitty.RenderImage(src, 4, 1, "#102030")
+	if err != nil || finalKitty == "" {
+		t.Fatalf("expected valid Kitty sequence, err=%v", err)
+	}
+	fadeKitty := rKitty.BuildOverlayFadeSeqs(finalKitty)
+	if len(fadeKitty) != len(OverlayFadeAlphas) {
+		t.Fatalf("expected %d Kitty fade frames, got %d", len(OverlayFadeAlphas), len(fadeKitty))
+	}
+	for i, seq := range fadeKitty {
+		if !strings.Contains(seq, "\x1b_G") {
+			t.Errorf("fade step %d should emit Kitty APC sequence", i)
+		}
+		if seq == finalKitty {
+			t.Errorf("fade step %d should differ from final 100%% Kitty frame", i)
+		}
+	}
+}

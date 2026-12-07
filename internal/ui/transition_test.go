@@ -8,6 +8,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/sweetfish329/marp-tui/internal/config"
+	"github.com/sweetfish329/marp-tui/internal/image"
 )
 
 func TestRenderTransitionFrames(t *testing.T) {
@@ -152,5 +153,53 @@ func TestPerSlideTransitionDirectiveOverride(t *testing.T) {
 	m.Update(tea.KeyPressMsg{Code: tea.KeyRight})
 	if m.transition.active {
 		t.Fatalf("expected _transition: none on slide 3 to suppress transition")
+	}
+}
+
+func TestOverlayFadeInStepsAndCancellation(t *testing.T) {
+	dir := t.TempDir()
+	mdPath := filepath.Join(dir, "fade_overlay.md")
+	content := "---\nmarp: true\n---\n# Heading One\n\n---\n# Heading Two\n"
+	if err := os.WriteFile(mdPath, []byte(content), 0644); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+
+	appCfg := config.DefaultConfig()
+	appCfg.Protocol = "kitty"
+	appCfg.Transition = config.TransitionNone
+
+	m, err := NewModel(Config{
+		FilePath:   mdPath,
+		AppConfig:  appCfg,
+		ConfigPath: filepath.Join(dir, "config.yaml"),
+	})
+	if err != nil {
+		t.Fatalf("NewModel failed: %v", err)
+	}
+	defer m.closeWatcher()
+
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	_ = m.View() // populates m.pendingOverlays with H1 heading image
+	if len(m.pendingOverlays) == 0 {
+		t.Fatalf("expected pending heading overlay for slide 1")
+	}
+
+	gen := m.overlayGen
+	// Intermediate fade steps should each emit a command (raw frame + next step tick)
+	for step := 0; step < len(image.OverlayFadeAlphas); step++ {
+		_, cmd := m.Update(FlushOverlayMsg{Gen: gen, Step: step, Fade: true})
+		if cmd == nil {
+			t.Fatalf("expected non-nil cmd at fade step %d", step)
+		}
+	}
+	// Final step renders final 100% overlay
+	_, finalCmd := m.Update(FlushOverlayMsg{Gen: gen, Step: len(image.OverlayFadeAlphas), Fade: true})
+	if finalCmd == nil {
+		t.Fatalf("expected non-nil cmd at final overlay step")
+	}
+	// Stale generation should be ignored
+	_, staleCmd := m.Update(FlushOverlayMsg{Gen: gen - 1, Step: 0, Fade: true})
+	if staleCmd != nil {
+		t.Fatalf("expected stale FlushOverlayMsg generation to be ignored")
 	}
 }

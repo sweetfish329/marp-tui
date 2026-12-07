@@ -64,6 +64,7 @@ type MarkdownRenderer struct {
 	fragmentStep         int // -1 shows all items; >=0 shows up to fragmentStep fragmented items
 	fragmentSeen         int
 	matchHeadingImageBox bool
+	placeholderImages    bool
 	fitHeadings          map[int]bool
 	headingIdx           int
 	subMode              bool
@@ -104,6 +105,12 @@ func (r *MarkdownRenderer) SetFragmentStep(step int) {
 // so transition animations keep identical slide geometry without coarse HalfBlock text.
 func (r *MarkdownRenderer) SetMatchHeadingImageBox(match bool) {
 	r.matchHeadingImageBox = match
+}
+
+// SetPlaceholderImages reserves exact layout space for inline images and falls back headings
+// to box-matched text during cell-only transitions so all pixel-layer images fade in uniformly.
+func (r *MarkdownRenderer) SetPlaceholderImages(enable bool) {
+	r.placeholderImages = enable
 }
 
 // SetFitHeadings specifies which 0-based headings in the slide carry Marp's <!-- fit --> directive.
@@ -249,7 +256,7 @@ func (r *MarkdownRenderer) renderHeading(h *ast.Heading) string {
 	// When a pixel-layer graphics protocol (Sixel, Kitty/Ghostty, iTerm2) is active,
 	// automatically render enlarged vector font headings for slide titles (H1-H3, or any <!-- fit --> heading)
 	// with the same visual decorations as text headings (left accent bar, rules, lead bars, bold highlight).
-	if r.imgRenderer != nil && r.imgRenderer.IsOverlayProtocol() && (h.Level <= 3 || isFit) {
+	if !r.placeholderImages && r.imgRenderer != nil && r.imgRenderer.IsOverlayProtocol() && (h.Level <= 3 || isFit) {
 		opts := HeadingImageOptions{
 			Spans:       r.extractHeadingSpans(h, false),
 			Level:       h.Level,
@@ -529,6 +536,12 @@ func (r *MarkdownRenderer) renderImageBlock(n *ast.Image, centerStandalone bool)
 
 	if r.imgRenderer != nil {
 		maxW, maxH := parseMarpImageSize(alt, r.width, r.height)
+		if r.placeholderImages {
+			_, usedH, err := r.imgRenderer.MeasureFittedCells(url, maxW, maxH)
+			if err == nil && usedH > 0 {
+				return formatOverlayBlock("\x1b[0m", 0, usedH)
+			}
+		}
 		imgFilter := toImageFilter(parser.ParseImageFilterTokens(strings.Fields(alt)))
 		rendered, usedW, usedH, err := r.imgRenderer.RenderFittedWithFilter(url, maxW, maxH, r.palette.Background, imgFilter)
 		if err == nil && rendered != "" {
