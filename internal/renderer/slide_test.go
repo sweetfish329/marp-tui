@@ -1,6 +1,7 @@
 package renderer
 
 import (
+	"fmt"
 	stdimage "image"
 	"image/color"
 	"image/png"
@@ -606,5 +607,170 @@ Line1<br>Line2 <mark>Marked</mark> H<sub>2</sub>O x<sup>2</sup> <span style="col
 		if strings.Contains(cellLines[i], "▀") {
 			t.Errorf("expected no HalfBlock mosaic in cell-only slide body row %d during overlay transition", i)
 		}
+	}
+}
+
+func TestBgRightFitAspectRatioAndCentering(t *testing.T) {
+	tmpDir := t.TempDir()
+	imgPath := filepath.Join(tmpDir, "wide.png")
+	rgba := stdimage.NewRGBA(stdimage.Rect(0, 0, 800, 400))
+	for y := 0; y < 400; y++ {
+		for x := 0; x < 800; x++ {
+			rgba.SetRGBA(x, y, color.RGBA{R: 50, G: 180, B: 120, A: 255})
+		}
+	}
+	f, err := os.Create(imgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(f, rgba); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	doc := `---
+marp: true
+---
+![bg right:40% fit](wide.png)
+
+## Fit Layout
+- Aspect ratio preserved
+`
+	p := parser.NewMarpParser()
+	slides, err := p.Parse(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	imgRKitty := image.NewImageRendererWithProtocol(tmpDir, image.ProtocolKitty)
+	imgRKitty.SetCellSize(10, 20)
+	sr := NewSlideRenderer(imgRKitty)
+	_, overlays := sr.RenderSlideWithOverlays(slides[0], 1, 120, 36, true, "")
+	if len(overlays) < 2 {
+		t.Fatalf("expected heading + bg fit overlays, got %d", len(overlays))
+	}
+
+	// Find the bg image overlay (the one positioned in the right 40% pane: Col >= 70)
+	var bgOv *GraphicOverlay
+	for i := range overlays {
+		if overlays[i].Col >= 70 {
+			bgOv = &overlays[i]
+			break
+		}
+	}
+	if bgOv == nil {
+		t.Fatalf("could not find right-pane bg overlay in %+v", overlays)
+	}
+	// Landscape image in a 48x35 right pane should be vertically centered (Row > 5), NOT anchored at row 0,
+	// and must not be stretched to full pane height (r=35).
+	if bgOv.Row < 5 {
+		t.Errorf("expected fitted bg overlay to be vertically centered (Row >= 5), got Row=%d", bgOv.Row)
+	}
+	if strings.Contains(bgOv.Seq, "r=35") {
+		t.Errorf("expected fitted bg overlay NOT to stretch to full pane height r=35")
+	}
+}
+
+func TestMultiColumnAndGridRendering(t *testing.T) {
+	doc := `---
+marp: true
+---
+## Compare
+
+<!-- columns -->
+LEFT_COL_MARKER
+<!-- column -->
+RIGHT_COL_MARKER
+<!-- /columns -->
+
+---
+## Grid
+
+<div class="grid-2x2">
+  <div>QUAD_TOP_LEFT</div>
+  <div>QUAD_TOP_RIGHT</div>
+  <div>QUAD_BOT_LEFT</div>
+  <div>QUAD_BOT_RIGHT</div>
+</div>
+`
+	p := parser.NewMarpParser()
+	slides, err := p.Parse(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	imgR := image.NewImageRendererWithProtocol(".", image.ProtocolHalfBlock)
+	sr := NewSlideRenderer(imgR)
+
+	outCols := sr.RenderSlide(slides[0], 2, 120, 34, false, "")
+	foundSameRow := false
+	for _, line := range strings.Split(outCols, "\n") {
+		if strings.Contains(line, "LEFT_COL_MARKER") && strings.Contains(line, "RIGHT_COL_MARKER") {
+			foundSameRow = true
+			break
+		}
+	}
+	if !foundSameRow {
+		t.Errorf("expected LEFT_COL_MARKER and RIGHT_COL_MARKER to render side-by-side on the same row")
+	}
+
+	outGrid := sr.RenderSlide(slides[1], 2, 120, 34, false, "")
+	foundTop := false
+	foundBot := false
+	for _, line := range strings.Split(outGrid, "\n") {
+		if strings.Contains(line, "QUAD_TOP_LEFT") && strings.Contains(line, "QUAD_TOP_RIGHT") {
+			foundTop = true
+		}
+		if strings.Contains(line, "QUAD_BOT_LEFT") && strings.Contains(line, "QUAD_BOT_RIGHT") {
+			foundBot = true
+		}
+	}
+	if !foundTop || !foundBot {
+		t.Errorf("expected 2x2 grid rows side-by-side (foundTop=%v, foundBot=%v)", foundTop, foundBot)
+	}
+}
+
+func TestVerticalOverflowAndScroll(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("---\nmarp: true\npaginate: true\n---\n## Long Slide\n\n")
+	for i := 1; i <= 24; i++ {
+		sb.WriteString(fmt.Sprintf("- Bullet item line %02d\n", i))
+	}
+
+	p := parser.NewMarpParser()
+	slides, err := p.Parse(sb.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	imgR := image.NewImageRendererWithProtocol(".", image.ProtocolHalfBlock)
+	sr := NewSlideRenderer(imgR)
+
+	// Render at scrollOffset = 0 on a compact terminal (80x20)
+	resTop := sr.RenderSlideFull(slides[0], 1, 80, 20, false, "", -1, 0)
+	if resTop.Overflow.MaxScroll <= 0 {
+		t.Fatalf("expected positive MaxScroll for 24-item slide on 80x20, got %+v", resTop.Overflow)
+	}
+	if !strings.Contains(resTop.Content, "▼ +") {
+		t.Errorf("expected bottom overflow indicator (▼ +) when content overflows")
+	}
+	if !strings.Contains(resTop.Content, "┃") {
+		t.Errorf("expected vertical scrollbar thumb (┃) when content overflows")
+	}
+	if strings.Contains(resTop.Content, "Bullet item line 24") {
+		t.Errorf("expected last item to be clipped before scrolling")
+	}
+
+	// Scroll to bottom and verify last line & top indicator appear
+	resBot := sr.RenderSlideFull(slides[0], 1, 80, 20, false, "", -1, resTop.Overflow.MaxScroll)
+	if resBot.Overflow.ScrollOffset != resTop.Overflow.MaxScroll {
+		t.Errorf("expected ScrollOffset=%d, got %d", resTop.Overflow.MaxScroll, resBot.Overflow.ScrollOffset)
+	}
+	if !strings.Contains(resBot.Content, "Bullet item line 24") {
+		t.Errorf("expected last item to appear after scrolling to bottom")
+	}
+	if !strings.Contains(resBot.Content, "▲ +") {
+		t.Errorf("expected top scroll indicator (▲ +) after scrolling down")
 	}
 }

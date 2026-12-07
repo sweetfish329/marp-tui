@@ -211,8 +211,9 @@ func ParseHTMLComments(markdown string) (global []RawDirectiveEntry, scoped []Ra
 		if comment == "" {
 			continue
 		}
-		// <!-- fit --> is Marp's auto-scaling heading keyword, never a speaker note
-		if strings.EqualFold(comment, "fit") {
+		// <!-- fit --> and layout markers (<!-- columns -->, <!-- column -->, <!-- /columns -->, etc.)
+		// are structural directives, never speaker notes.
+		if strings.EqualFold(comment, "fit") || IsLayoutComment(comment) {
 			continue
 		}
 

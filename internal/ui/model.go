@@ -73,6 +73,8 @@ type Model struct {
 	slides          []*parser.Slide
 	currentIndex    int
 	fragmentStep    int
+	scrollOffset    int
+	lastOverflow    renderer.SlideOverflowInfo
 	overviewIndex   int
 	width           int
 	height          int
@@ -245,6 +247,8 @@ func (m *Model) loadFile(filePath string) error {
 	m.slides = slides
 	m.currentIndex = 0
 	m.fragmentStep = 0
+	m.scrollOffset = 0
+	m.lastOverflow = renderer.SlideOverflowInfo{}
 	m.overviewIndex = 0
 	m.hasMarpFrontmatter = hasMarp
 	m.hasAnyFrontmatter = hasFM
@@ -1057,6 +1061,12 @@ func (m *Model) handlePresentationKey(msg tea.KeyPressMsg) tea.Cmd {
 	case key.Matches(msg, m.keys.Prev):
 		return m.stepPrevSlide()
 
+	case key.Matches(msg, m.keys.ScrollDown):
+		return m.scrollSlideBy(msg.String(), +1)
+
+	case key.Matches(msg, m.keys.ScrollUp):
+		return m.scrollSlideBy(msg.String(), -1)
+
 	case key.Matches(msg, m.keys.First):
 		return m.jumpToSlide(0)
 
@@ -1114,8 +1124,30 @@ func (m *Model) handlePresentationKey(msg tea.KeyPressMsg) tea.Cmd {
 	return nil
 }
 
+func (m *Model) scrollSlideBy(keyStr string, dir int) tea.Cmd {
+	if m.lastOverflow.VisibleLines == 0 {
+		m.renderCurrentSlideCellFrame()
+	}
+	if m.lastOverflow.MaxScroll <= 0 {
+		return nil
+	}
+	step := 1
+	if keyStr == "ctrl+d" || keyStr == "ctrl+u" {
+		step = max(1, m.lastOverflow.VisibleLines/2)
+	}
+	next := m.scrollOffset + dir*step
+	next = max(0, min(m.lastOverflow.MaxScroll, next))
+	if next == m.scrollOffset {
+		return nil
+	}
+	m.scrollOffset = next
+	m.transition.cancel()
+	return m.refreshSlideImmediateCmd()
+}
+
 func (m *Model) renderCurrentSlideCellFrame() (string, []renderer.GraphicOverlay) {
 	if len(m.slides) == 0 || m.slideRenderer == nil {
+		m.lastOverflow = renderer.SlideOverflowInfo{}
 		return "", nil
 	}
 	currentSlide := m.slides[m.currentIndex]
@@ -1123,7 +1155,7 @@ func (m *Model) renderCurrentSlideCellFrame() (string, []renderer.GraphicOverlay
 	if currentSlide.FragmentCount > 0 {
 		fragStep = m.fragmentStep
 	}
-	return m.slideRenderer.RenderSlideWithStep(
+	res := m.slideRenderer.RenderSlideFull(
 		currentSlide,
 		len(m.slides),
 		m.width,
@@ -1131,7 +1163,11 @@ func (m *Model) renderCurrentSlideCellFrame() (string, []renderer.GraphicOverlay
 		m.fullScreen,
 		m.themeOverride,
 		fragStep,
+		m.scrollOffset,
 	)
+	m.lastOverflow = res.Overflow
+	m.scrollOffset = res.Overflow.ScrollOffset
+	return res.Content, res.Overlays
 }
 
 func (m *Model) renderCurrentSlideCellOnly() string {
@@ -1337,6 +1373,8 @@ func (m *Model) jumpToSlide(targetIdx int) tea.Cmd {
 	}
 	m.currentIndex = targetIdx
 	m.fragmentStep = 0
+	m.scrollOffset = 0
+	m.lastOverflow = renderer.SlideOverflowInfo{}
 	if targetIdx != prevIdx {
 		dir := 1
 		if targetIdx < prevIdx {
@@ -1360,6 +1398,8 @@ func (m *Model) nextSlide() bool {
 	if m.currentIndex < len(m.slides)-1 {
 		m.currentIndex++
 		m.fragmentStep = 0
+		m.scrollOffset = 0
+		m.lastOverflow = renderer.SlideOverflowInfo{}
 		return true
 	}
 	return false
@@ -1376,6 +1416,8 @@ func (m *Model) prevSlide() bool {
 	if m.currentIndex > 0 {
 		m.currentIndex--
 		m.fragmentStep = m.slides[m.currentIndex].FragmentCount
+		m.scrollOffset = 0
+		m.lastOverflow = renderer.SlideOverflowInfo{}
 		return true
 	}
 	return false
@@ -1531,6 +1573,22 @@ func (m *Model) renderStatusBar(pal theme.Palette) string {
 	}
 
 	centerBadge := centerStyle.Render(centerText) + mutedFg.Render(dots)
+	if !m.transition.active && m.lastOverflow.MaxScroll > 0 {
+		var ovText string
+		if m.lastOverflow.ScrollOffset > 0 {
+			ovText = fmt.Sprintf(" ↕ %d/%d (+%dL) ", m.lastOverflow.ScrollOffset, m.lastOverflow.MaxScroll, m.lastOverflow.MaxScroll)
+		} else {
+			ovText = fmt.Sprintf(" ⚠ OVERFLOW +%dL ", m.lastOverflow.MaxScroll)
+		}
+		ovStyle := lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#FBBF24")).
+			Background(lipgloss.Color("#3B2F0E")).
+			Bold(true)
+		centerBadge = ovStyle.Render(ovText)
+		if m.width >= 100 {
+			centerBadge = centerStyle.Render(centerText) + " " + centerBadge
+		}
+	}
 
 	// Right indicator: slide numbers, optional fragment progress, and percentage
 	pct := int(float64(m.currentIndex+1) / float64(len(m.slides)) * 100)

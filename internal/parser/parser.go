@@ -145,6 +145,7 @@ type Slide struct {
 	Directives    Directives
 	BgImages      []BgImage
 	FitHeadings   map[int]bool
+	LayoutBlocks  []LayoutBlock
 	Notes         []string
 	FragmentCount int
 	AST           ast.Node
@@ -701,6 +702,9 @@ func (p *MarpParser) Parse(content string) ([]*Slide, error) {
 		// Detect <!-- fit --> headings before stripping HTML comments
 		fitHeadings := detectFitHeadings(cleanContent)
 
+		// Detect multi-column / grid layout containers before stripping HTML comments
+		layoutBlocks := ParseLayoutBlocks(cleanContent)
+
 		// Remove HTML comments from display content (preserving inline code and code blocks)
 		displayContent := StripHTMLComments(cleanContent)
 		displayContent = ReplaceEmojiShortcodes(displayContent)
@@ -710,6 +714,32 @@ func (p *MarpParser) Parse(content string) ([]*Slide, error) {
 		source := []byte(displayContent)
 		doc := p.md.Parse(source)
 
+		fragCount := countFragmentItems(doc)
+		if len(layoutBlocks) > 0 {
+			fragCount = 0
+			for bi := range layoutBlocks {
+				blk := &layoutBlocks[bi]
+				if blk.Kind == LayoutBlockMarkdown {
+					blk.FitHeadings = detectFitHeadings(blk.Content)
+					cleaned := strings.TrimSpace(ReplaceEmojiShortcodes(StripHTMLComments(blk.Content)))
+					blk.Content = cleaned
+					blk.Source = []byte(cleaned)
+					blk.AST = p.md.Parse(blk.Source)
+					fragCount += countFragmentItems(blk.AST)
+				} else {
+					for ci := range blk.Cells {
+						cell := &blk.Cells[ci]
+						cell.FitHeadings = detectFitHeadings(cell.Content)
+						cleaned := strings.TrimSpace(ReplaceEmojiShortcodes(StripHTMLComments(cell.Content)))
+						cell.Content = cleaned
+						cell.Source = []byte(cleaned)
+						cell.AST = p.md.Parse(cell.Source)
+						fragCount += countFragmentItems(cell.AST)
+					}
+				}
+			}
+		}
+
 		slides = append(slides, &Slide{
 			Index:         i + 1,
 			RawContent:    raw,
@@ -717,8 +747,9 @@ func (p *MarpParser) Parse(content string) ([]*Slide, error) {
 			Directives:    effective,
 			BgImages:      bgImages,
 			FitHeadings:   fitHeadings,
+			LayoutBlocks:  layoutBlocks,
 			Notes:         notes,
-			FragmentCount: countFragmentItems(doc),
+			FragmentCount: fragCount,
 			AST:           doc,
 			Source:        source,
 		})

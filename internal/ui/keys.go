@@ -6,6 +6,8 @@ import "charm.land/bubbles/v2/key"
 type PresentationKeyMap struct {
 	Next       key.Binding
 	Prev       key.Binding
+	ScrollDown key.Binding
+	ScrollUp   key.Binding
 	First      key.Binding
 	Last       key.Binding
 	Overview   key.Binding
@@ -28,6 +30,14 @@ func DefaultPresentationKeyMap() PresentationKeyMap {
 		Prev: key.NewBinding(
 			key.WithKeys("left", "up", "h", "k", "backspace", "pgup"),
 			key.WithHelp("← / h / Backspace / Scroll↑", "Previous slide / fragment"),
+		),
+		ScrollDown: key.NewBinding(
+			key.WithKeys("J", "shift+down", "ctrl+down", "ctrl+d"),
+			key.WithHelp("J / Shift+↓ / Ctrl+d", "Scroll overflowing slide down"),
+		),
+		ScrollUp: key.NewBinding(
+			key.WithKeys("K", "shift+up", "ctrl+up", "ctrl+u"),
+			key.WithHelp("K / Shift+↑ / Ctrl+u", "Scroll overflowing slide up"),
 		),
 		First: key.NewBinding(
 			key.WithKeys("g", "home"),
@@ -80,7 +90,7 @@ func (k PresentationKeyMap) ShortHelp() []key.Binding {
 // FullHelp returns all key bindings grouped for full help views.
 func (k PresentationKeyMap) FullHelp() [][]key.Binding {
 	return [][]key.Binding{
-		{k.Next, k.Prev, k.First, k.Last, k.Overview, k.Browse},
+		{k.Next, k.Prev, k.ScrollDown, k.ScrollUp, k.First, k.Last, k.Overview, k.Browse},
 		{k.Theme, k.FullScreen, k.Settings, k.Reload, k.Help, k.Quit},
 	}
 }

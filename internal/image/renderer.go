@@ -333,44 +333,20 @@ func (r *ImageRenderer) Render(imgURL string, maxCellsW, maxCellsH int, bgHex st
 	return r.RenderWithFilter(imgURL, maxCellsW, maxCellsH, bgHex, ImageFilter{})
 }
 
-// RenderWithFilter renders an image to fit within width and height cells with optional Marp filters.
+// RenderWithFilter renders an image to fit within width and height cells while preserving its aspect ratio,
+// with optional Marp filters applied.
 func (r *ImageRenderer) RenderWithFilter(imgURL string, maxCellsW, maxCellsH int, bgHex string, filter ImageFilter) (string, error) {
-	if maxCellsW <= 0 || maxCellsH <= 0 {
-		return "", nil
-	}
-
-	r.mu.RLock()
-	proto := r.protocol
-	cacheKey := fmt.Sprintf("%s:%d:%d:%s:%s%s", imgURL, maxCellsW, maxCellsH, bgHex, proto, filter.CacheKey())
-	if cached, ok := r.cache[cacheKey]; ok {
-		r.mu.RUnlock()
-		return cached, nil
-	}
-	r.mu.RUnlock()
-
-	img, err := r.loadImage(imgURL)
-	if err != nil {
-		// Return placeholder on error
-		placeholder := r.renderPlaceholder(imgURL, maxCellsW, maxCellsH, err.Error())
-		return placeholder, err
-	}
-
-	if filter.HasFilter() {
-		img = ApplyFilter(img, filter, bgHex)
-	}
-
-	rendered := r.renderByProtocol(img, maxCellsW, maxCellsH, bgHex, proto)
-
-	r.mu.Lock()
-	r.cache[cacheKey] = rendered
-	r.mu.Unlock()
-
-	return rendered, nil
+	rendered, _, _, err := r.RenderFittedWithFilter(imgURL, maxCellsW, maxCellsH, bgHex, filter)
+	return rendered, err
 }
 
 // fitImageCells calculates the exact terminal cell dimensions (usedW, usedH) that fit
 // an image of size (srcW, srcH) inside (maxCellsW, maxCellsH) while preserving its aspect ratio.
 func (r *ImageRenderer) fitImageCells(srcW, srcH, maxCellsW, maxCellsH int, proto Protocol) (int, int) {
+	return r.fitImageCellsWithOptions(srcW, srcH, maxCellsW, maxCellsH, proto, false)
+}
+
+func (r *ImageRenderer) fitImageCellsWithOptions(srcW, srcH, maxCellsW, maxCellsH int, proto Protocol, allowUpscale bool) (int, int) {
 	if srcW <= 0 || srcH <= 0 || maxCellsW <= 0 || maxCellsH <= 0 {
 		return max(1, maxCellsW), max(1, maxCellsH)
 	}
@@ -378,8 +354,8 @@ func (r *ImageRenderer) fitImageCells(srcW, srcH, maxCellsW, maxCellsH int, prot
 	if proto == ProtocolHalfBlock {
 		// Half-block renders 1x2 virtual pixels per terminal cell.
 		scale := min(float64(maxCellsW)/float64(srcW), float64(maxCellsH*2)/float64(srcH))
-		newW := max(1, int(float64(srcW)*scale))
-		newH := max(1, int(float64(srcH)*scale))
+		newW := max(1, int(math.Round(float64(srcW)*scale)))
+		newH := max(1, int(math.Round(float64(srcH)*scale)))
 		if newH%2 != 0 {
 			newH++
 		}
@@ -392,13 +368,13 @@ func (r *ImageRenderer) fitImageCells(srcW, srcH, maxCellsW, maxCellsH int, prot
 	maxPxW := maxCellsW * cellPxW
 	maxPxH := maxCellsH * cellPxH
 	scale := min(float64(maxPxW)/float64(srcW), float64(maxPxH)/float64(srcH))
-	if scale > 1.0 {
+	if !allowUpscale && scale > 1.0 {
 		scale = 1.0 // avoid blurry upscaling beyond native image resolution
 	}
 	drawW := max(1.0, float64(srcW)*scale)
 	drawH := max(1.0, float64(srcH)*scale)
-	usedW := min(maxCellsW, max(1, int(math.Ceil(drawW/float64(cellPxW)))))
-	usedH := min(maxCellsH, max(1, int(math.Ceil(drawH/float64(cellPxH)))))
+	usedW := min(maxCellsW, max(1, int(math.Round(drawW/float64(cellPxW)))))
+	usedH := min(maxCellsH, max(1, int(math.Round(drawH/float64(cellPxH)))))
 	return usedW, usedH
 }
 
@@ -428,6 +404,17 @@ func (r *ImageRenderer) RenderFitted(imgURL string, maxCellsW, maxCellsH int, bg
 // RenderFittedWithFilter renders an image preserving its aspect ratio with optional Marp filters,
 // returning the rendered escape sequence along with the exact occupied cell width and height.
 func (r *ImageRenderer) RenderFittedWithFilter(imgURL string, maxCellsW, maxCellsH int, bgHex string, filter ImageFilter) (string, int, int, error) {
+	return r.renderFittedInternal(imgURL, maxCellsW, maxCellsH, bgHex, filter, false)
+}
+
+// RenderContainWithFilter renders an image in CSS `contain` mode (`![bg ... fit]`):
+// preserving exact aspect ratio while scaling up or down to fit cleanly inside maxCellsW x maxCellsH,
+// returning the rendered sequence and its exact occupied cell width and height.
+func (r *ImageRenderer) RenderContainWithFilter(imgURL string, maxCellsW, maxCellsH int, bgHex string, filter ImageFilter) (string, int, int, error) {
+	return r.renderFittedInternal(imgURL, maxCellsW, maxCellsH, bgHex, filter, true)
+}
+
+func (r *ImageRenderer) renderFittedInternal(imgURL string, maxCellsW, maxCellsH int, bgHex string, filter ImageFilter, allowUpscale bool) (string, int, int, error) {
 	if maxCellsW <= 0 || maxCellsH <= 0 {
 		return "", 0, 0, nil
 	}
@@ -440,10 +427,14 @@ func (r *ImageRenderer) RenderFittedWithFilter(imgURL string, maxCellsW, maxCell
 
 	proto := r.GetProtocol()
 	bounds := img.Bounds()
-	usedW, usedH := r.fitImageCells(bounds.Dx(), bounds.Dy(), maxCellsW, maxCellsH, proto)
+	usedW, usedH := r.fitImageCellsWithOptions(bounds.Dx(), bounds.Dy(), maxCellsW, maxCellsH, proto, allowUpscale)
 
 	cellPxW, cellPxH := r.GetCellSize()
-	cacheKey := fmt.Sprintf("fit:%s:%d:%d:%d:%d:%s:%s%s", imgURL, usedW, usedH, cellPxW, cellPxH, bgHex, proto, filter.CacheKey())
+	modeKey := "fit"
+	if allowUpscale {
+		modeKey = "contain"
+	}
+	cacheKey := fmt.Sprintf("%s:%s:%d:%d:%d:%d:%s:%s%s", modeKey, imgURL, usedW, usedH, cellPxW, cellPxH, bgHex, proto, filter.CacheKey())
 	r.mu.RLock()
 	if cached, ok := r.cache[cacheKey]; ok {
 		r.mu.RUnlock()
@@ -451,11 +442,28 @@ func (r *ImageRenderer) RenderFittedWithFilter(imgURL string, maxCellsW, maxCell
 	}
 	r.mu.RUnlock()
 
-	if filter.HasFilter() {
-		img = ApplyFilter(img, filter, bgHex)
+	workImg := img
+	if allowUpscale && proto == ProtocolSixel {
+		// renderSixel clamps scale <= 1.0, so upscale small source images to contain target pixels
+		// while preserving exact aspect ratio.
+		srcW, srcH := bounds.Dx(), bounds.Dy()
+		targetW := min(maxPixelWidth, max(1, usedW*cellPxW))
+		targetH := min(maxPixelHeight, max(6, ((usedH*cellPxH)/6)*6))
+		if srcW > 0 && srcH > 0 && (srcW < targetW && srcH < targetH) {
+			scale := min(float64(targetW)/float64(srcW), float64(targetH)/float64(srcH))
+			newW := max(1, int(math.Round(float64(srcW)*scale)))
+			newH := max(1, int(math.Round(float64(srcH)*scale)))
+			scaled := image.NewRGBA(image.Rect(0, 0, newW, newH))
+			draw.CatmullRom.Scale(scaled, scaled.Bounds(), img, bounds, draw.Src, nil)
+			workImg = scaled
+		}
 	}
 
-	rendered := r.renderByProtocol(img, usedW, usedH, bgHex, proto)
+	if filter.HasFilter() {
+		workImg = ApplyFilter(workImg, filter, bgHex)
+	}
+
+	rendered := r.renderByProtocol(workImg, usedW, usedH, bgHex, proto)
 
 	r.mu.Lock()
 	r.cache[cacheKey] = rendered

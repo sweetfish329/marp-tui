@@ -313,3 +313,62 @@ func TestConfigModalAndFontSelection(t *testing.T) {
 		t.Errorf("expected saved theme 'default', got %q", saved.Theme)
 	}
 }
+
+func TestOverflowStatusBarAndScrolling(t *testing.T) {
+	tmpDir := t.TempDir()
+	mdPath := filepath.Join(tmpDir, "overflow.md")
+
+	var sb strings.Builder
+	sb.WriteString("---\nmarp: true\n---\n## Overflow Slide\n\n")
+	for i := 1; i <= 25; i++ {
+		sb.WriteString("- Overflow item row\n")
+	}
+	sb.WriteString("\n---\n## Second Slide\n\nShort text.\n")
+
+	if err := os.WriteFile(mdPath, []byte(sb.String()), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := NewModel(Config{
+		FilePath: mdPath,
+		AppConfig: config.AppConfig{
+			Protocol:   "halfblock",
+			Transition: config.TransitionNone,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewModel error: %v", err)
+	}
+	m.width = 90
+	m.height = 20
+
+	viewTop := m.View().Content
+	if m.lastOverflow.MaxScroll <= 0 {
+		t.Fatalf("expected overflow on slide 0, got %+v", m.lastOverflow)
+	}
+	if !strings.Contains(viewTop, "OVERFLOW") {
+		t.Errorf("expected OVERFLOW badge in status bar")
+	}
+
+	// Scroll down with Shift+J ('J')
+	_, _ = m.Update(tea.KeyPressMsg{Code: 'J', Text: "J"})
+	if m.scrollOffset != 1 {
+		t.Errorf("expected scrollOffset=1 after 'J', got %d", m.scrollOffset)
+	}
+
+	// Scroll up with Shift+K ('K')
+	_, _ = m.Update(tea.KeyPressMsg{Code: 'K', Text: "K"})
+	if m.scrollOffset != 0 {
+		t.Errorf("expected scrollOffset=0 after 'K', got %d", m.scrollOffset)
+	}
+
+	// Scroll down then advance to next slide: scrollOffset must reset to 0
+	_, _ = m.Update(tea.KeyPressMsg{Code: 'J', Text: "J"})
+	_, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyRight})
+	if m.currentIndex != 1 {
+		t.Fatalf("expected currentIndex=1, got %d", m.currentIndex)
+	}
+	if m.scrollOffset != 0 {
+		t.Errorf("expected scrollOffset to reset to 0 on slide change, got %d", m.scrollOffset)
+	}
+}

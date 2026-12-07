@@ -355,3 +355,97 @@ Launch :rocket: and keep ` + "`:rocket:`" + ` literal.
 		t.Errorf("unexpected extended bg filters: %+v", bg)
 	}
 }
+
+func TestParseMultiColumnAndGridLayouts(t *testing.T) {
+	doc := `---
+marp: true
+---
+## Shorthand Columns
+
+<!-- columns: 40% 60% -->
+### Left Col
+* First fragment
+<!-- column -->
+### Right Col
+* Second fragment
+<!-- /columns -->
+
+---
+## HTML cols-equal & grid-2x2
+
+<div class="cols-equal">
+  <div>
+    ### Before
+    - Slow build
+  </div>
+  <div>
+    ### After
+    - Fast build
+  </div>
+</div>
+
+---
+## Grid 2x2
+
+<div class="grid-2x2">
+  <div>
+    **Cell 1**
+  </div>
+  <div>
+    **Cell 2**
+  </div>
+  <div>
+    **Cell 3**
+  </div>
+  <div>
+    **Cell 4**
+  </div>
+</div>
+`
+	p := NewMarpParser()
+	slides, err := p.Parse(doc)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	if len(slides) != 3 {
+		t.Fatalf("expected 3 slides, got %d", len(slides))
+	}
+
+	// Slide 0: shorthand <!-- columns: 40% 60% -->
+	s0 := slides[0]
+	if len(s0.Notes) != 0 {
+		t.Errorf("layout comments must not become speaker notes, got %+v", s0.Notes)
+	}
+	if len(s0.LayoutBlocks) != 2 {
+		t.Fatalf("expected 2 layout blocks on slide 0 (heading + columns), got %d", len(s0.LayoutBlocks))
+	}
+	cols0 := s0.LayoutBlocks[1]
+	if cols0.Kind != LayoutBlockColumns || len(cols0.Cells) != 2 {
+		t.Fatalf("expected 2-cell columns block, got kind=%v cells=%d", cols0.Kind, len(cols0.Cells))
+	}
+	if len(cols0.Weights) != 2 || cols0.Weights[0] != 40 || cols0.Weights[1] != 60 {
+		t.Errorf("expected weights [40 60], got %+v", cols0.Weights)
+	}
+	if s0.FragmentCount != 2 {
+		t.Errorf("expected 2 fragment items across columns, got %d", s0.FragmentCount)
+	}
+
+	// Slide 1: HTML <div class="cols-equal"> with indented Markdown
+	s1 := slides[1]
+	if len(s1.LayoutBlocks) != 2 || s1.LayoutBlocks[1].Kind != LayoutBlockColumns || len(s1.LayoutBlocks[1].Cells) != 2 {
+		t.Fatalf("expected HTML cols-equal to parse into 2 cells, got %+v", s1.LayoutBlocks)
+	}
+	if !strings.HasPrefix(s1.LayoutBlocks[1].Cells[0].Content, "### Before") {
+		t.Errorf("expected indented HTML cell to be dedented cleanly, got %q", s1.LayoutBlocks[1].Cells[0].Content)
+	}
+
+	// Slide 2: HTML <div class="grid-2x2">
+	s2 := slides[2]
+	if len(s2.LayoutBlocks) != 2 || s2.LayoutBlocks[1].Kind != LayoutBlockColumns {
+		t.Fatalf("expected grid-2x2 layout block, got %+v", s2.LayoutBlocks)
+	}
+	grid := s2.LayoutBlocks[1]
+	if grid.MaxCols != 2 || len(grid.Cells) != 4 {
+		t.Errorf("expected MaxCols=2 and 4 cells for grid-2x2, got MaxCols=%d cells=%d", grid.MaxCols, len(grid.Cells))
+	}
+}

@@ -3,6 +3,7 @@ package renderer
 import (
 	"fmt"
 	"image/color"
+	"math"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -36,6 +37,21 @@ type GraphicOverlay struct {
 	Col int    // 0-based terminal column
 	Row int    // 0-based terminal row
 	Seq string // Raw DCS / APC / OSC graphic escape sequence(s)
+}
+
+// SlideOverflowInfo reports vertical overflow and active scroll position for a rendered slide.
+type SlideOverflowInfo struct {
+	TotalLines   int
+	VisibleLines int
+	ScrollOffset int
+	MaxScroll    int
+}
+
+// SlideRenderResult bundles the rendered slide cells, pixel-layer overlays, and overflow metrics.
+type SlideRenderResult struct {
+	Content  string
+	Overlays []GraphicOverlay
+	Overflow SlideOverflowInfo
 }
 
 // FormatOverlaySequence builds an atomic synchronized terminal escape stream that positions
@@ -102,31 +118,52 @@ func SlideHasGraphicOverlays(slide *parser.Slide) bool {
 	if len(slide.BgImages) > 0 {
 		return true
 	}
-	if slide.AST == nil {
-		return false
-	}
 	headingImg := IsHeadingImageEnabled()
-	headingIdx := 0
-	found := false
-	_ = ast.Walk(slide.AST, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
-		if !entering || found {
-			return ast.WalkContinue, nil
+	astHasOverlay := func(root ast.Node, fitHeadings map[int]bool) bool {
+		if root == nil {
+			return false
 		}
-		switch node := n.(type) {
-		case *ast.Image:
-			found = true
-			return ast.WalkStop, nil
-		case *ast.Heading:
-			isFit := slide.FitHeadings != nil && slide.FitHeadings[headingIdx]
-			headingIdx++
-			if headingImg && (node.Level <= 3 || isFit) {
+		headingIdx := 0
+		found := false
+		_ = ast.Walk(root, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+			if !entering || found {
+				return ast.WalkContinue, nil
+			}
+			switch node := n.(type) {
+			case *ast.Image:
 				found = true
 				return ast.WalkStop, nil
+			case *ast.Heading:
+				isFit := fitHeadings != nil && fitHeadings[headingIdx]
+				headingIdx++
+				if headingImg && (node.Level <= 3 || isFit) {
+					found = true
+					return ast.WalkStop, nil
+				}
+			}
+			return ast.WalkContinue, nil
+		})
+		return found
+	}
+
+	if len(slide.LayoutBlocks) > 0 {
+		for _, blk := range slide.LayoutBlocks {
+			if blk.Kind == parser.LayoutBlockMarkdown {
+				if astHasOverlay(blk.AST, blk.FitHeadings) {
+					return true
+				}
+			} else {
+				for _, cell := range blk.Cells {
+					if astHasOverlay(cell.AST, cell.FitHeadings) {
+						return true
+					}
+				}
 			}
 		}
-		return ast.WalkContinue, nil
-	})
-	return found
+		return false
+	}
+
+	return astHasOverlay(slide.AST, slide.FitHeadings)
 }
 
 // RenderSlideFadeTarget renders the cell-only target frame for fade transitions:
@@ -148,6 +185,13 @@ func (sr *SlideRenderer) RenderSlideFadeTarget(slide *parser.Slide, totalPages i
 // RenderSlideWithStep renders a slide revealing up to fragmentStep fragmented list items
 // (negative values reveal all items).
 func (sr *SlideRenderer) RenderSlideWithStep(slide *parser.Slide, totalPages int, termW, termH int, fullScreen bool, themeOverride string, fragmentStep int) (string, []GraphicOverlay) {
+	res := sr.RenderSlideFull(slide, totalPages, termW, termH, fullScreen, themeOverride, fragmentStep, 0)
+	return res.Content, res.Overlays
+}
+
+// RenderSlideFull renders a slide with optional fragment step and vertical scroll offset,
+// returning rendered cell output, pixel-layer overlays, and vertical overflow metadata.
+func (sr *SlideRenderer) RenderSlideFull(slide *parser.Slide, totalPages int, termW, termH int, fullScreen bool, themeOverride string, fragmentStep int, scrollOffset int) SlideRenderResult {
 	if termW < 40 {
 		termW = 40
 	}
@@ -238,6 +282,8 @@ func (sr *SlideRenderer) RenderSlideWithStep(slide *parser.Slide, totalPages int
 		}
 	}
 
+	var overflowInfo SlideOverflowInfo
+
 	if len(splitImgs) > 0 {
 		pct := splitImgs[0].SplitPct
 		if pct <= 0 || pct >= 100 {
@@ -268,45 +314,24 @@ func (sr *SlideRenderer) RenderSlideWithStep(slide *parser.Slide, totalPages int
 		// Prepare text pane rows (height slideH)
 		paneRows := make([]string, slideH)
 
-		// Header on row 1 of text pane
-		if slide.Directives.Header != "" {
-			headerText := truncateText(RenderInlineMarkdown(slide.Directives.Header, pal, pal.Muted), textW)
-			paneRows[1] = strings.Repeat(" ", panePadX) + headerText
-		}
-
-		// Footer & Paginate on row slideH - 2 of text pane
-		footerLeft := ""
-		if slide.Directives.Footer != "" {
-			footerLeft = truncateText(RenderInlineMarkdown(slide.Directives.Footer, pal, pal.Muted), max(8, textW-6))
-		}
-		footerRight := ""
-		if shouldShowPaginate(slide) {
-			pageTxt := fmt.Sprintf("%d", effectivePageNumber(slide))
-			footerRight = fgAnsiHex(pal.Muted) + "\x1b[1m" + pageTxt + "\x1b[0m"
-		}
-		if footerLeft != "" || footerRight != "" {
-			flw := lipgloss.Width(footerLeft)
-			frw := lipgloss.Width(footerRight)
-			gap := max(1, textW-flw-frw)
-			paneRows[slideH-2] = strings.Repeat(" ", panePadX) + footerLeft + strings.Repeat(" ", gap) + footerRight
-		}
-
 		// Body content in text pane: rows 2 .. slideH - 3
 		contentStartRow := 2
 		contentEndRow := slideH - 2
 		contentH := max(1, contentEndRow-contentStartRow)
 
 		bodyLines := renderSlideBodyLines(pal, sr.imgRenderer, slide, textW, contentH, isLead, fragmentStep, sr.matchHeadingImageBox, sr.placeholderImages, sr.blankHeadingImages)
+		overflowInfo = layoutBodyWithOverflow(paneRows, bodyLines, contentStartRow, contentH, panePadX, paneW, textW, scrollOffset, isLead, isUncover, pal)
 
-		startR := computeVerticalStart(len(bodyLines), contentH, isLead, isUncover, pal.CenterContent)
-		for i := 0; i < len(bodyLines) && (startR+i) < contentH; i++ {
-			paneRows[contentStartRow+startR+i] = strings.Repeat(" ", panePadX) + bodyLines[i]
-		}
+		// Header on row 1 of text pane (plus top scroll indicator if scrolled)
+		paneRows[1] = formatSlideHeaderRow(slide.Directives.Header, pal, panePadX, textW, overflowInfo)
+
+		// Footer & Paginate on row slideH - 2 of text pane (plus bottom overflow indicator)
+		paneRows[slideH-2] = formatSlideFooterRow(slide, pal, panePadX, textW, overflowInfo)
 
 		// Combine text pane and image pane across all slideH rows
 		for r := 0; r < slideH; r++ {
 			tLine := paneRows[r]
-			tLen := lipgloss.Width(tLine)
+			tLen := visibleRowWidth(tLine)
 			tPad := max(0, paneW-tLen)
 			paddedText := tLine + strings.Repeat(" ", tPad)
 
@@ -314,7 +339,7 @@ func (sr *SlideRenderer) RenderSlideWithStep(slide *parser.Slide, totalPages int
 			if r < len(imgLines) {
 				iLine = imgLines[r]
 			}
-			iLen := lipgloss.Width(iLine)
+			iLen := visibleRowWidth(iLine)
 			iPad := max(0, imgW-iLen)
 			paddedImg := iLine + strings.Repeat(" ", iPad)
 
@@ -332,35 +357,6 @@ func (sr *SlideRenderer) RenderSlideWithStep(slide *parser.Slide, totalPages int
 		}
 	} else {
 		// Standard full-width slide layout
-		// Header at row 1 (shown on all slides including lead, matching official Marp)
-		if slide.Directives.Header != "" {
-			headerText := truncateText(RenderInlineMarkdown(slide.Directives.Header, pal, pal.Muted), slideW-(padX*2))
-			slideRows[1] = strings.Repeat(" ", padX) + headerText
-		}
-
-		// Footer & Paginate at row slideH - 2 (shown on all slides including lead, matching official Marp)
-		footerLeft := ""
-		if slide.Directives.Footer != "" {
-			footerLeft = truncateText(RenderInlineMarkdown(slide.Directives.Footer, pal, pal.Muted), max(8, slideW-(padX*2)-6))
-		}
-
-		footerRight := ""
-		if shouldShowPaginate(slide) {
-			pageTxt := fmt.Sprintf("%d", effectivePageNumber(slide))
-			footerRight = fgAnsiHex(pal.Muted) + "\x1b[1m" + pageTxt + "\x1b[0m"
-		}
-
-		if footerLeft != "" || footerRight != "" {
-			flw := lipgloss.Width(footerLeft)
-			frw := lipgloss.Width(footerRight)
-			availableFooterW := slideW - (padX * 2)
-			gap := availableFooterW - flw - frw
-			if gap < 1 {
-				gap = 1
-			}
-			slideRows[slideH-2] = strings.Repeat(" ", padX) + footerLeft + strings.Repeat(" ", gap) + footerRight
-		}
-
 		// Main body area: from row 2 to slideH - 3
 		contentStartRow := 2
 		contentEndRow := slideH - 2
@@ -371,12 +367,13 @@ func (sr *SlideRenderer) RenderSlideWithStep(slide *parser.Slide, totalPages int
 			textW = 20
 		}
 		bodyLines := renderSlideBodyLines(pal, sr.imgRenderer, slide, textW, contentH, isLead, fragmentStep, sr.matchHeadingImageBox, sr.placeholderImages, sr.blankHeadingImages)
+		overflowInfo = layoutBodyWithOverflow(slideRows, bodyLines, contentStartRow, contentH, padX, slideW, textW, scrollOffset, isLead, isUncover, pal)
 
-		startR := computeVerticalStart(len(bodyLines), contentH, isLead, isUncover, pal.CenterContent)
+		// Header at row 1 (shown on all slides including lead, matching official Marp)
+		slideRows[1] = formatSlideHeaderRow(slide.Directives.Header, pal, padX, textW, overflowInfo)
 
-		for i := 0; i < len(bodyLines) && (startR+i) < contentH; i++ {
-			slideRows[contentStartRow+startR+i] = strings.Repeat(" ", padX) + bodyLines[i]
-		}
+		// Footer & Paginate at row slideH - 2 (shown on all slides including lead, matching official Marp)
+		slideRows[slideH-2] = formatSlideFooterRow(slide, pal, padX, textW, overflowInfo)
 	}
 
 	stageH := termH - 1
@@ -400,7 +397,11 @@ func (sr *SlideRenderer) RenderSlideWithStep(slide *parser.Slide, totalPages int
 	}
 
 	if fullScreen {
-		return strings.Join(slideRows, "\n"), overlays
+		return SlideRenderResult{
+			Content:  strings.Join(slideRows, "\n"),
+			Overlays: overlays,
+			Overflow: overflowInfo,
+		}
 	}
 
 	// Theater Stage with Soft Drop Shadow
@@ -444,7 +445,11 @@ func (sr *SlideRenderer) RenderSlideWithStep(slide *parser.Slide, totalPages int
 		}
 	}
 
-	return strings.Join(stageRows, "\n"), overlays
+	return SlideRenderResult{
+		Content:  strings.Join(stageRows, "\n"),
+		Overlays: overlays,
+		Overflow: overflowInfo,
+	}
 }
 
 // extractRowGraphics scans a slide row for DCS (Sixel), APC (Kitty/Ghostty), or OSC 1337 (iTerm2)
@@ -877,18 +882,37 @@ func (sr *SlideRenderer) renderBgImagePane(imgs []parser.BgImage, paneW, paneH i
 	}
 
 	renderOne := func(bg parser.BgImage, w, h int) []string {
+		res := make([]string, max(0, h))
 		if w <= 0 || h <= 0 {
-			return make([]string, max(0, h))
+			return res
 		}
 		flt := bgImageFilter(bg)
-		var out string
 		if bg.Fit {
-			out, _ = sr.imgRenderer.RenderWithFilter(bg.URL, w, h, bgHex, flt)
-		} else {
-			out, _ = sr.imgRenderer.RenderCoverWithFilter(bg.URL, w, h, bgHex, flt)
+			out, usedW, usedH, err := sr.imgRenderer.RenderContainWithFilter(bg.URL, w, h, bgHex, flt)
+			if out == "" {
+				return res
+			}
+			topPad := max(0, (h-usedH)/2)
+			leftPad := max(0, (w-usedW)/2)
+			padStr := ""
+			if leftPad > 0 {
+				padStr = strings.Repeat(" ", leftPad)
+			}
+			if err == nil && sr.imgRenderer.IsOverlayProtocol() {
+				if topPad < h {
+					res[topPad] = padStr + out
+				}
+				return res
+			}
+			lines := strings.Split(out, "\n")
+			for i := 0; i < len(lines) && topPad+i < h; i++ {
+				res[topPad+i] = padStr + lines[i]
+			}
+			return res
 		}
+
+		out, _ := sr.imgRenderer.RenderCoverWithFilter(bg.URL, w, h, bgHex, flt)
 		lines := strings.Split(out, "\n")
-		res := make([]string, h)
 		for i := 0; i < h && i < len(lines); i++ {
 			res[i] = lines[i]
 		}
@@ -960,7 +984,7 @@ func (sr *SlideRenderer) renderBgImagePane(imgs []parser.BgImage, paneW, paneH i
 				line = colParts[idx][r]
 			}
 			sb.WriteString(line)
-			if pad := slotW - lipgloss.Width(line); pad > 0 {
+			if pad := slotW - visibleRowWidth(line); pad > 0 {
 				sb.WriteString(strings.Repeat(" ", pad))
 			}
 		}
@@ -977,7 +1001,12 @@ func renderSlideBodyLines(pal theme.Palette, imgR *image.ImageRenderer, slide *p
 	mdRenderer.SetPlaceholderImages(placeholderImages)
 	mdRenderer.SetBlankHeadingImages(blankHeadingImages)
 	mdRenderer.SetFitHeadings(slide.FitHeadings)
-	bodyText := mdRenderer.RenderNode(slide.AST, slide.Source)
+	var bodyText string
+	if len(slide.LayoutBlocks) > 0 {
+		bodyText = mdRenderer.RenderLayoutBlocks(slide.LayoutBlocks)
+	} else {
+		bodyText = mdRenderer.RenderNode(slide.AST, slide.Source)
+	}
 	lines := strings.Split(bodyText, "\n")
 	if len(lines) <= contentH {
 		return lines
@@ -1005,4 +1034,183 @@ func compactBlankLines(lines []string, targetH int) []string {
 		}
 	}
 	return out
+}
+
+func overflowAccentHex(pal theme.Palette) string {
+	if pal.IsDark {
+		return "#FBBF24"
+	}
+	return "#D97706"
+}
+
+// layoutBodyWithOverflow places bodyLines into targetRows[contentStartRow : contentStartRow+contentH],
+// applying vertical scrolling when bodyLines exceeds contentH, guarding clipped pixel-layer overlays,
+// and drawing a subtle vertical scrollbar in the right margin whenever overflow occurs.
+func layoutBodyWithOverflow(
+	targetRows []string,
+	bodyLines []string,
+	contentStartRow, contentH, padX, paneW, textW, scrollOffset int,
+	isLead, isUncover bool,
+	pal theme.Palette,
+) SlideOverflowInfo {
+	totalLines := len(bodyLines)
+	maxScroll := max(0, totalLines-contentH)
+	clamped := max(0, min(scrollOffset, maxScroll))
+	visibleEnd := min(totalLines, clamped+contentH)
+	visible := bodyLines[clamped:visibleEnd]
+
+	info := SlideOverflowInfo{
+		TotalLines:   totalLines,
+		VisibleLines: contentH,
+		ScrollOffset: clamped,
+		MaxScroll:    maxScroll,
+	}
+
+	startR := computeVerticalStart(len(visible), contentH, isLead, isUncover, pal.CenterContent)
+	warnHex := overflowAccentHex(pal)
+	leftPad := strings.Repeat(" ", padX)
+
+	for i := 0; i < len(visible) && (startR+i) < contentH; i++ {
+		line := visible[i]
+		// Guard against pixel-layer graphics whose bottom rows extend past the clipped viewport:
+		// replace with a clean notice so graphics do not bleed over the footer or status bar.
+		if maxScroll > 0 && hasInlineGraphics(line) {
+			span := 1
+			for k := clamped + i + 1; k < totalLines && bodyLines[k] == "\x1b[0m"; k++ {
+				span++
+			}
+			if clamped+i+span > visibleEnd && span <= contentH {
+				notice := "▼ [image clipped — press J / Shift+↓ to scroll]"
+				if textW < lipgloss.Width(notice) {
+					notice = "▼ [image clipped — J/Shift+↓]"
+				}
+				line = fgAnsiHex(warnHex) + "\x1b[1m" + truncateText(notice, textW) + "\x1b[0m"
+			}
+		}
+		targetRows[contentStartRow+startR+i] = leftPad + line
+	}
+
+	// Draw subtle vertical scrollbar in right margin when overflowing
+	if maxScroll > 0 && padX >= 2 && paneW > 4 {
+		barCol := paneW - 2
+		thumbH := max(1, int(math.Round(float64(contentH)*float64(contentH)/float64(totalLines))))
+		if thumbH > contentH {
+			thumbH = contentH
+		}
+		thumbStart := 0
+		if contentH > thumbH {
+			thumbStart = int(math.Round(float64(clamped) / float64(maxScroll) * float64(contentH-thumbH)))
+		}
+		trackColor := pal.TableBorder
+		if trackColor == "" {
+			trackColor = pal.Muted
+		}
+		trackGlyph := fgAnsiHex(trackColor) + "│" + "\x1b[0m"
+		thumbGlyph := fgAnsiHex(warnHex) + "┃" + "\x1b[0m"
+
+		for i := 0; i < contentH; i++ {
+			rowIdx := contentStartRow + i
+			row := targetRows[rowIdx]
+			w := visibleRowWidth(row)
+			if w >= barCol {
+				continue
+			}
+			glyph := trackGlyph
+			if i >= thumbStart && i < thumbStart+thumbH {
+				glyph = thumbGlyph
+			}
+			targetRows[rowIdx] = row + strings.Repeat(" ", barCol-w) + glyph
+		}
+	}
+
+	return info
+}
+
+func formatSlideHeaderRow(header string, pal theme.Palette, padX, textW int, ov SlideOverflowInfo) string {
+	topBadge := ""
+	if ov.MaxScroll > 0 && ov.ScrollOffset > 0 {
+		label := fmt.Sprintf("▲ +%d lines", ov.ScrollOffset)
+		if textW < 34 {
+			label = fmt.Sprintf("▲ +%d", ov.ScrollOffset)
+		}
+		topBadge = fgAnsiHex(overflowAccentHex(pal)) + "\x1b[1m" + label + "\x1b[0m"
+	}
+
+	headerLeft := ""
+	if header != "" {
+		maxHeaderW := textW
+		if topBadge != "" {
+			maxHeaderW = max(8, textW-lipgloss.Width(topBadge)-2)
+		}
+		headerLeft = truncateText(RenderInlineMarkdown(header, pal, pal.Muted), maxHeaderW)
+	}
+
+	if headerLeft == "" && topBadge == "" {
+		return ""
+	}
+	if topBadge == "" {
+		return strings.Repeat(" ", padX) + headerLeft
+	}
+	hlw := lipgloss.Width(headerLeft)
+	tbw := lipgloss.Width(topBadge)
+	gap := max(1, textW-hlw-tbw)
+	return strings.Repeat(" ", padX) + headerLeft + strings.Repeat(" ", gap) + topBadge
+}
+
+func formatSlideFooterRow(slide *parser.Slide, pal theme.Palette, padX, textW int, ov SlideOverflowInfo) string {
+	footerRight := ""
+	if shouldShowPaginate(slide) {
+		pageTxt := fmt.Sprintf("%d", effectivePageNumber(slide))
+		footerRight = fgAnsiHex(pal.Muted) + "\x1b[1m" + pageTxt + "\x1b[0m"
+	}
+
+	overflowBadge := ""
+	if ov.MaxScroll > 0 {
+		below := ov.MaxScroll - ov.ScrollOffset
+		var label string
+		if below > 0 {
+			switch {
+			case textW >= 54:
+				label = fmt.Sprintf("▼ +%d lines (J/Shift+↓)", below)
+			case textW >= 32:
+				label = fmt.Sprintf("▼ +%d lines", below)
+			default:
+				label = fmt.Sprintf("▼ +%d", below)
+			}
+		} else {
+			if textW >= 40 {
+				label = "▲ end (K/Shift+↑)"
+			} else {
+				label = "▲ end"
+			}
+		}
+		overflowBadge = fgAnsiHex(overflowAccentHex(pal)) + "\x1b[1m" + label + "\x1b[0m"
+	}
+
+	rightPart := footerRight
+	if overflowBadge != "" {
+		if footerRight != "" {
+			rightPart = overflowBadge + "  " + footerRight
+		} else {
+			rightPart = overflowBadge
+		}
+	}
+
+	footerLeft := ""
+	if slide.Directives.Footer != "" {
+		rw := lipgloss.Width(rightPart)
+		maxLeftW := max(8, textW-rw-2)
+		if rw == 0 {
+			maxLeftW = max(8, textW-6)
+		}
+		footerLeft = truncateText(RenderInlineMarkdown(slide.Directives.Footer, pal, pal.Muted), maxLeftW)
+	}
+
+	if footerLeft == "" && rightPart == "" {
+		return ""
+	}
+	flw := lipgloss.Width(footerLeft)
+	frw := lipgloss.Width(rightPart)
+	gap := max(1, textW-flw-frw)
+	return strings.Repeat(" ", padX) + footerLeft + strings.Repeat(" ", gap) + rightPart
 }

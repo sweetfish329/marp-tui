@@ -209,6 +209,33 @@ $$
 
 ---
 
+![bg right:40% fit](assets/hero.png)
+
+## :framed_picture: `![bg right:40% fit]` アスペクト比維持
+
+`fit` / `contain` 指定時は Kitty / iTerm2 / Sixel / HalfBlock すべてで縦横比を厳守し、ペイン中央に綺麗に配置します。
+
+- 引き伸ばしゼロ（`cover` は従来どおりトリミング全面表示）
+- スプリット 2 カラムの図表スライドに最適
+
+---
+
+## :sparkles: テキスト 2 カラム & 2x2 グリッド
+
+<!-- columns: 50% 50% -->
+### 簡易記法 (`<!-- columns -->`)
+- `<!-- columns -->` 〜 `<!-- column -->` 〜 `<!-- /columns -->`
+- 比率指定: `<!-- columns: 40% 60% -->`
+- 本家 Marp でもコメントとして無視される安全設計
+<!-- column -->
+### HTML コンテナ互換
+- `<div class="cols-equal">` / `<div class="columns">`
+- `<div class="grid-2x2">` で 2x2 グリッド描画
+- 縦に溢れたスライドは `⚠ OVERFLOW` 表示 + `J` / `Shift+↓` でスクロール可能
+<!-- /columns -->
+
+---
+
 ![bg](assets/hero.png)
 
 ____

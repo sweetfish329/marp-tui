@@ -264,3 +264,63 @@ func TestBuildOverlayFadeSeqsSixelAndKitty(t *testing.T) {
 		}
 	}
 }
+
+func TestBgFitContainPreservesAspectRatio(t *testing.T) {
+	tmpDir := t.TempDir()
+	imgPath := filepath.Join(tmpDir, "wide.png")
+
+	// 800x400 (2:1 landscape image)
+	img := image.NewRGBA(image.Rect(0, 0, 800, 400))
+	for y := 0; y < 400; y++ {
+		for x := 0; x < 800; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 40, G: 120, B: 220, A: 255})
+		}
+	}
+	f, err := os.Create(imgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(f, img); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	// Tall split pane: 30x30 cells at 10x20 px/cell = 300x600 px.
+	// A 2:1 image contained in 300x600 px fits at 300x150 px -> 30x8 cells (NOT 30x30!).
+	rKitty := NewImageRendererWithProtocol(tmpDir, ProtocolKitty)
+	rKitty.SetCellSize(10, 20)
+	seqKitty, usedW, usedH, err := rKitty.RenderContainWithFilter("wide.png", 30, 30, "#FFFFFF", ImageFilter{})
+	if err != nil {
+		t.Fatalf("kitty contain error: %v", err)
+	}
+	if usedW != 30 || usedH != 8 {
+		t.Errorf("expected Kitty contain cells 30x8, got %dx%d", usedW, usedH)
+	}
+	if !strings.Contains(seqKitty, "c=30") || !strings.Contains(seqKitty, "r=8") || strings.Contains(seqKitty, "r=30") {
+		t.Errorf("expected Kitty sequence with c=30 and r=8 (not stretched to r=30), got header %q", seqKitty[:min(80, len(seqKitty))])
+	}
+
+	// RenderWithFilter itself must also preserve aspect ratio (no stretching)
+	seqFit, err := rKitty.RenderWithFilter("wide.png", 30, 30, "#FFFFFF", ImageFilter{})
+	if err != nil {
+		t.Fatalf("kitty RenderWithFilter error: %v", err)
+	}
+	if !strings.Contains(seqFit, "r=8") || strings.Contains(seqFit, "r=30") {
+		t.Errorf("expected RenderWithFilter to preserve aspect ratio (r=8), got header %q", seqFit[:min(80, len(seqFit))])
+	}
+
+	// iTerm2 protocol must also receive aspect-preserving cell dimensions
+	rITerm := NewImageRendererWithProtocol(tmpDir, ProtocolITerm2)
+	rITerm.SetCellSize(10, 20)
+	seqITerm, itW, itH, err := rITerm.RenderContainWithFilter("wide.png", 30, 30, "#FFFFFF", ImageFilter{})
+	if err != nil {
+		t.Fatalf("iterm2 contain error: %v", err)
+	}
+	if itW != 30 || itH != 8 {
+		t.Errorf("expected iTerm2 contain cells 30x8, got %dx%d", itW, itH)
+	}
+	if !strings.Contains(seqITerm, "width=30") || !strings.Contains(seqITerm, "height=8") {
+		t.Errorf("expected iTerm2 sequence with width=30 and height=8, got header %q", seqITerm[:min(120, len(seqITerm))])
+	}
+}
