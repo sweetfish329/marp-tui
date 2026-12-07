@@ -24,6 +24,13 @@ type TransitionTickMsg struct {
 	Gen uint64
 }
 
+// TransitionOverlaysReadyMsg delivers pixel-layer overlays and prewarmed fade frames
+// generated concurrently in a background goroutine while the slide transition animates.
+type TransitionOverlaysReadyMsg struct {
+	Gen      uint64
+	Overlays []renderer.GraphicOverlay
+}
+
 type transitionState struct {
 	active        bool
 	gen           uint64
@@ -35,6 +42,7 @@ type transitionState struct {
 	fromFrame     string
 	toFrame       string
 	finalOverlays []renderer.GraphicOverlay
+	overlaysReady bool
 }
 
 func computeTransitionTiming(durationMs int) (int, time.Duration) {
@@ -55,6 +63,7 @@ func (ts *transitionState) cancel() {
 	ts.fromFrame = ""
 	ts.toFrame = ""
 	ts.finalOverlays = nil
+	ts.overlaysReady = false
 }
 
 func (ts *transitionState) progress() float64 {

@@ -209,3 +209,83 @@ func TestOverlayFadeInStepsAndCancellation(t *testing.T) {
 		t.Fatalf("expected 0 fade step interval when disabled, got %v", iv)
 	}
 }
+
+func TestParallelOverlayPrepAndFadeOverlap(t *testing.T) {
+	dir := t.TempDir()
+	mdPath := filepath.Join(dir, "parallel.md")
+	content := "---\nmarp: true\n---\n# Slide One\n\n---\n# Slide Two\n\nBody text\n"
+	if err := os.WriteFile(mdPath, []byte(content), 0644); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+
+	appCfg := config.DefaultConfig()
+	appCfg.Protocol = "kitty"
+	appCfg.Transition = config.TransitionFade
+	appCfg.TransitionDurationMs = 350
+	appCfg.SetImageFadeMs(110)
+
+	m, err := NewModel(Config{
+		FilePath:   mdPath,
+		AppConfig:  appCfg,
+		ConfigPath: filepath.Join(dir, "config.yaml"),
+	})
+	if err != nil {
+		t.Fatalf("NewModel failed: %v", err)
+	}
+	defer m.closeWatcher()
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	// Navigate to slide 2 with fade transition -> should start immediately with overlapped cell duration
+	m.Update(tea.KeyPressMsg{Code: tea.KeyRight})
+	if !m.transition.active || m.transition.mode != config.TransitionFade {
+		t.Fatalf("expected active fade transition")
+	}
+	fullSteps, _ := computeTransitionTiming(350)
+	if m.transition.totalSteps >= fullSteps {
+		t.Fatalf("expected fade cell steps (%d) to be shortened for overlay fade overlap (< %d)", m.transition.totalSteps, fullSteps)
+	}
+	// Target fade cell frame should keep body text while reserving blank space for vector heading
+	if !strings.Contains(m.transition.toFrame, "Body text") {
+		t.Fatalf("expected fade target frame to contain body text")
+	}
+	if strings.Contains(m.transition.toFrame, "Slide Two") {
+		t.Fatalf("expected fade target frame to reserve blank space for vector heading to avoid text->image flash")
+	}
+
+	// Simulate concurrent goroutine finishing overlay prep before transition completes
+	gen := m.transition.gen
+	prepCmd := m.prepareTransitionOverlaysCmd(gen)
+	if prepCmd == nil {
+		t.Fatalf("expected non-nil prepareTransitionOverlaysCmd")
+	}
+	readyMsg := prepCmd()
+	if _, ok := readyMsg.(TransitionOverlaysReadyMsg); !ok {
+		t.Fatalf("expected TransitionOverlaysReadyMsg, got %T", readyMsg)
+	}
+	m.Update(readyMsg)
+	if !m.transition.overlaysReady || len(m.transition.finalOverlays) == 0 {
+		t.Fatalf("expected transition overlaysReady=true with non-empty overlays")
+	}
+
+	// Completing the transition should hand off pre-computed overlays directly to pendingOverlays
+	total := m.transition.totalSteps
+	for i := 0; i < total; i++ {
+		m.Update(TransitionTickMsg{Gen: gen})
+	}
+	if m.transition.active {
+		t.Fatalf("expected transition to finish")
+	}
+	if len(m.pendingOverlays) == 0 {
+		t.Fatalf("expected pendingOverlays to be populated from parallel preparation")
+	}
+
+	// Also verify late-arriving TransitionOverlaysReadyMsg triggers immediate FlushOverlayMsg
+	m.waitingOverlayTransGen = 99
+	_, lateCmd := m.Update(TransitionOverlaysReadyMsg{Gen: 99, Overlays: m.pendingOverlays})
+	if lateCmd == nil {
+		t.Fatalf("expected late TransitionOverlaysReadyMsg to trigger immediate FlushOverlayMsg")
+	}
+	if _, ok := lateCmd().(FlushOverlayMsg); !ok {
+		t.Fatalf("expected FlushOverlayMsg from late ready handoff")
+	}
+}

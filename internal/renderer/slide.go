@@ -11,6 +11,7 @@ import (
 	"github.com/sweetfish329/marp-tui/internal/image"
 	"github.com/sweetfish329/marp-tui/internal/parser"
 	"github.com/sweetfish329/marp-tui/internal/theme"
+	"github.com/yuin/goldmark/v2/ast"
 )
 
 // SlideRenderer coordinates rendering a slide into the terminal window.
@@ -18,6 +19,7 @@ type SlideRenderer struct {
 	imgRenderer          *image.ImageRenderer
 	matchHeadingImageBox bool
 	placeholderImages    bool
+	blankHeadingImages   bool
 }
 
 // NewSlideRenderer creates a new SlideRenderer.
@@ -78,13 +80,64 @@ func (sr *SlideRenderer) RenderSlideWithOverlays(slide *parser.Slide, totalPages
 
 // RenderSlideCellOnly renders the complete slide purely into terminal cells (crisp text headings
 // vertically padded to match vector heading image height, plus blank layout-accurate space for
-// pixel-layer images) so transitions animate cleanly without coarse HalfBlock flicker and all
-// images fade in uniformly once the transition settles.
+// pixel-layer images) so slide transitions animate cleanly without coarse HalfBlock flicker.
 func (sr *SlideRenderer) RenderSlideCellOnly(slide *parser.Slide, totalPages int, termW, termH int, fullScreen bool, themeOverride string, fragmentStep int) string {
 	if sr.imgRenderer != nil && sr.imgRenderer.IsOverlayProtocol() {
 		cellSR := NewSlideRenderer(sr.imgRenderer)
 		cellSR.matchHeadingImageBox = true
 		cellSR.placeholderImages = true
+		out, _ := cellSR.RenderSlideWithStep(slide, totalPages, termW, termH, fullScreen, themeOverride, fragmentStep)
+		return out
+	}
+	out, _ := sr.RenderSlideWithStep(slide, totalPages, termW, termH, fullScreen, themeOverride, fragmentStep)
+	return out
+}
+
+// SlideHasGraphicOverlays reports whether rendering slide under an overlay protocol
+// will produce at least one pixel-layer graphic (heading image, background image, or inline image).
+func SlideHasGraphicOverlays(slide *parser.Slide) bool {
+	if slide == nil {
+		return false
+	}
+	if len(slide.BgImages) > 0 {
+		return true
+	}
+	if slide.AST == nil {
+		return false
+	}
+	headingImg := IsHeadingImageEnabled()
+	headingIdx := 0
+	found := false
+	_ = ast.Walk(slide.AST, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering || found {
+			return ast.WalkContinue, nil
+		}
+		switch node := n.(type) {
+		case *ast.Image:
+			found = true
+			return ast.WalkStop, nil
+		case *ast.Heading:
+			isFit := slide.FitHeadings != nil && slide.FitHeadings[headingIdx]
+			headingIdx++
+			if headingImg && (node.Level <= 3 || isFit) {
+				found = true
+				return ast.WalkStop, nil
+			}
+		}
+		return ast.WalkContinue, nil
+	})
+	return found
+}
+
+// RenderSlideFadeTarget renders the cell-only target frame for fade transitions:
+// both pixel-layer images and vector heading images reserve exact blank space so the cell fade
+// settles seamlessly into the overlay fade-in without a text->blank->image flash.
+func (sr *SlideRenderer) RenderSlideFadeTarget(slide *parser.Slide, totalPages int, termW, termH int, fullScreen bool, themeOverride string, fragmentStep int) string {
+	if sr.imgRenderer != nil && sr.imgRenderer.IsOverlayProtocol() {
+		cellSR := NewSlideRenderer(sr.imgRenderer)
+		cellSR.matchHeadingImageBox = true
+		cellSR.placeholderImages = true
+		cellSR.blankHeadingImages = true
 		out, _ := cellSR.RenderSlideWithStep(slide, totalPages, termW, termH, fullScreen, themeOverride, fragmentStep)
 		return out
 	}
@@ -243,7 +296,7 @@ func (sr *SlideRenderer) RenderSlideWithStep(slide *parser.Slide, totalPages int
 		contentEndRow := slideH - 2
 		contentH := max(1, contentEndRow-contentStartRow)
 
-		bodyLines := renderSlideBodyLines(pal, sr.imgRenderer, slide, textW, contentH, isLead, fragmentStep, sr.matchHeadingImageBox, sr.placeholderImages)
+		bodyLines := renderSlideBodyLines(pal, sr.imgRenderer, slide, textW, contentH, isLead, fragmentStep, sr.matchHeadingImageBox, sr.placeholderImages, sr.blankHeadingImages)
 
 		startR := computeVerticalStart(len(bodyLines), contentH, isLead, isUncover, pal.CenterContent)
 		for i := 0; i < len(bodyLines) && (startR+i) < contentH; i++ {
@@ -317,7 +370,7 @@ func (sr *SlideRenderer) RenderSlideWithStep(slide *parser.Slide, totalPages int
 		if textW < 20 {
 			textW = 20
 		}
-		bodyLines := renderSlideBodyLines(pal, sr.imgRenderer, slide, textW, contentH, isLead, fragmentStep, sr.matchHeadingImageBox, sr.placeholderImages)
+		bodyLines := renderSlideBodyLines(pal, sr.imgRenderer, slide, textW, contentH, isLead, fragmentStep, sr.matchHeadingImageBox, sr.placeholderImages, sr.blankHeadingImages)
 
 		startR := computeVerticalStart(len(bodyLines), contentH, isLead, isUncover, pal.CenterContent)
 
@@ -916,12 +969,13 @@ func (sr *SlideRenderer) renderBgImagePane(imgs []parser.BgImage, paneW, paneH i
 	return rows
 }
 
-func renderSlideBodyLines(pal theme.Palette, imgR *image.ImageRenderer, slide *parser.Slide, textW, contentH int, isLead bool, fragmentStep int, matchHeadingImageBox, placeholderImages bool) []string {
+func renderSlideBodyLines(pal theme.Palette, imgR *image.ImageRenderer, slide *parser.Slide, textW, contentH int, isLead bool, fragmentStep int, matchHeadingImageBox, placeholderImages, blankHeadingImages bool) []string {
 	mdRenderer := NewMarkdownRenderer(pal, imgR, textW, isLead)
 	mdRenderer.SetHeight(contentH)
 	mdRenderer.SetFragmentStep(fragmentStep)
 	mdRenderer.SetMatchHeadingImageBox(matchHeadingImageBox)
 	mdRenderer.SetPlaceholderImages(placeholderImages)
+	mdRenderer.SetBlankHeadingImages(blankHeadingImages)
 	mdRenderer.SetFitHeadings(slide.FitHeadings)
 	bodyText := mdRenderer.RenderNode(slide.AST, slide.Source)
 	lines := strings.Split(bodyText, "\n")

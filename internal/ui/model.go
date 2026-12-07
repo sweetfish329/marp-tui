@@ -93,15 +93,16 @@ type Model struct {
 	watchDone     chan struct{}
 
 	// Terminal pixel metrics & post-render graphic overlay synchronization
-	cellPxW           int
-	cellPxH           int
-	hasExactCellSize  bool
-	detectedAutoProto image.Protocol
-	overlayGen        uint64
-	pendingOverlays   []renderer.GraphicOverlay
-	transition        transitionState
-	quitting          bool
-	lastPrewarmKey    string
+	cellPxW                int
+	cellPxH                int
+	hasExactCellSize       bool
+	detectedAutoProto      image.Protocol
+	overlayGen             uint64
+	waitingOverlayTransGen uint64
+	pendingOverlays        []renderer.GraphicOverlay
+	transition             transitionState
+	quitting               bool
+	lastPrewarmKey         string
 }
 
 // Config provides initial configuration options for the presentation.
@@ -291,7 +292,7 @@ func (m *Model) scheduleOverlayWithFadeCmd(fade bool) tea.Cmd {
 	}
 	m.overlayGen++
 	gen := m.overlayGen
-	return tea.Tick(25*time.Millisecond, func(time.Time) tea.Msg {
+	return tea.Tick(22*time.Millisecond, func(time.Time) tea.Msg {
 		return FlushOverlayMsg{Gen: gen, Step: 0, Fade: fade}
 	})
 }
@@ -302,6 +303,7 @@ func (m *Model) scheduleOverlayWithFadeCmd(fade bool) tea.Cmd {
 func (m *Model) quitCmd() tea.Cmd {
 	m.quitting = true
 	m.overlayGen++
+	m.waitingOverlayTransGen = 0
 	m.pendingOverlays = nil
 	m.closeWatcher()
 	if m.imgRenderer != nil && m.imgRenderer.IsOverlayProtocol() {
@@ -415,6 +417,7 @@ func (m *Model) refreshLayoutCmd() tea.Cmd {
 // clearOverlayGraphicsCmd clears pixel-layer graphics when opening modals or switching away.
 func (m *Model) clearOverlayGraphicsCmd() tea.Cmd {
 	m.overlayGen++ // cancel any in-flight overlay ticks
+	m.waitingOverlayTransGen = 0
 	if m.imgRenderer == nil || !m.imgRenderer.IsOverlayProtocol() {
 		return nil
 	}
@@ -567,15 +570,42 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Raw(seq)
 
+	case TransitionOverlaysReadyMsg:
+		if m.quitting {
+			return m, nil
+		}
+		if m.transition.active && msg.Gen == m.transition.gen {
+			m.transition.finalOverlays = msg.Overlays
+			m.transition.overlaysReady = true
+			return m, nil
+		}
+		if m.waitingOverlayTransGen != 0 && msg.Gen == m.waitingOverlayTransGen {
+			m.waitingOverlayTransGen = 0
+			m.pendingOverlays = msg.Overlays
+			m.overlayGen++
+			gen := m.overlayGen
+			return m, func() tea.Msg {
+				return FlushOverlayMsg{Gen: gen, Step: 0, Fade: true}
+			}
+		}
+		return m, nil
+
 	case TransitionTickMsg:
 		if !m.transition.active || msg.Gen != m.transition.gen {
 			return m, nil
 		}
 		m.transition.step++
 		if m.transition.step >= m.transition.totalSteps {
+			gen := m.transition.gen
+			overlaysReady := m.transition.overlaysReady
 			finalOverlays := m.transition.finalOverlays
 			m.transition.cancel()
-			m.pendingOverlays = finalOverlays
+			if overlaysReady {
+				m.waitingOverlayTransGen = 0
+				m.pendingOverlays = finalOverlays
+			} else {
+				m.waitingOverlayTransGen = gen
+			}
 			return m, m.scheduleOverlayCmd()
 		}
 		gen := m.transition.gen
@@ -911,6 +941,7 @@ func (m *Model) applyConfigRowAction(delta int) {
 				m.imgRenderer.UpgradeAutoProtocol(m.detectedAutoProto)
 			}
 		}
+		renderer.ClearHeadingRenderCache()
 		m.lastPrewarmKey = ""
 		m.configModal.dirty = true
 
@@ -1146,27 +1177,83 @@ func (m *Model) effectiveTransitionForSlide(targetIdx int) (string, int) {
 	return mode, durationMs
 }
 
+func (m *Model) renderCurrentSlideFadeTarget() string {
+	if len(m.slides) == 0 || m.slideRenderer == nil {
+		return ""
+	}
+	currentSlide := m.slides[m.currentIndex]
+	fragStep := -1
+	if currentSlide.FragmentCount > 0 {
+		fragStep = m.fragmentStep
+	}
+	return m.slideRenderer.RenderSlideFadeTarget(
+		currentSlide,
+		len(m.slides),
+		m.width,
+		max(1, m.height-1),
+		m.fullScreen,
+		m.themeOverride,
+		fragStep,
+	)
+}
+
+func (m *Model) prepareTransitionOverlaysCmd(gen uint64) tea.Cmd {
+	if m.imgRenderer == nil || !m.imgRenderer.IsOverlayProtocol() || len(m.slides) == 0 || m.slideRenderer == nil {
+		return nil
+	}
+	slide := m.slides[m.currentIndex]
+	total := len(m.slides)
+	w := m.width
+	h := max(1, m.height-1)
+	full := m.fullScreen
+	themeOvr := m.themeOverride
+	fragStep := -1
+	if slide.FragmentCount > 0 {
+		fragStep = m.fragmentStep
+	}
+	sr := m.slideRenderer
+	imgR := m.imgRenderer
+	fadeEnabled := m.appConfig.ImageFadeMs() > 0
+
+	return func() tea.Msg {
+		_, overlays := sr.RenderSlideWithStep(slide, total, w, h, full, themeOvr, fragStep)
+		if fadeEnabled {
+			for _, ov := range overlays {
+				imgR.PrewarmOverlayFade(ov.Seq)
+			}
+		}
+		return TransitionOverlaysReadyMsg{
+			Gen:      gen,
+			Overlays: overlays,
+		}
+	}
+}
+
 func (m *Model) startTransitionCmd(prevFrame string, dir int) tea.Cmd {
 	mode, durationMs := m.effectiveTransitionForSlide(m.currentIndex)
+	m.waitingOverlayTransGen = 0
 	if mode == config.TransitionNone || prevFrame == "" || m.width <= 0 || m.height <= 1 {
 		m.transition.cancel()
 		return m.refreshSlideCmd()
 	}
 
-	// Pre-render the target slide overlays and cell-only frame BEFORE starting the transition.
-	_, finalOverlays := m.renderCurrentSlideCellFrame()
-	if m.appConfig.ImageFadeMs() > 0 && m.imgRenderer != nil && m.imgRenderer.IsOverlayProtocol() && len(finalOverlays) > 0 {
-		imgR := m.imgRenderer
-		ovCopy := make([]renderer.GraphicOverlay, len(finalOverlays))
-		copy(ovCopy, finalOverlays)
-		go func() {
-			for _, ov := range ovCopy {
-				imgR.PrewarmOverlayFade(ov.Seq)
+	// Render lightweight cell-only target frame synchronously (~1ms) so animation starts immediately,
+	// while heavy pixel-layer image encoding and fade-in frame generation run concurrently in a goroutine.
+	var toFrame string
+	cellDurationMs := durationMs
+	if mode == config.TransitionFade {
+		toFrame = m.renderCurrentSlideFadeTarget()
+		if m.imgRenderer != nil && m.imgRenderer.IsOverlayProtocol() && len(m.slides) > 0 {
+			if fadeMs := m.appConfig.ImageFadeMs(); fadeMs > 0 && renderer.SlideHasGraphicOverlays(m.slides[m.currentIndex]) {
+				// Overlap fade timing: let the cell fade settle slightly earlier so image fade-in
+				// flows directly from the settled card without adding extra wait time.
+				cellDurationMs = max(120, durationMs-fadeMs)
 			}
-		}()
+		}
+	} else {
+		toFrame = m.renderCurrentSlideCellOnly()
 	}
-	toFrame := m.renderCurrentSlideCellOnly()
-	steps, interval := computeTransitionTiming(durationMs)
+	steps, interval := computeTransitionTiming(cellDurationMs)
 
 	m.transition.gen++
 	m.transition.active = true
@@ -1177,16 +1264,21 @@ func (m *Model) startTransitionCmd(prevFrame string, dir int) tea.Cmd {
 	m.transition.interval = interval
 	m.transition.fromFrame = prevFrame
 	m.transition.toFrame = toFrame
-	m.transition.finalOverlays = finalOverlays
+	m.transition.finalOverlays = nil
+	m.transition.overlaysReady = false
 
 	gen := m.transition.gen
-	tickCmd := tea.Tick(interval, func(time.Time) tea.Msg {
-		return TransitionTickMsg{Gen: gen}
-	})
+	cmds := make([]tea.Cmd, 0, 3)
 	if clearCmd := m.clearOverlayGraphicsCmd(); clearCmd != nil {
-		return tea.Batch(clearCmd, tickCmd)
+		cmds = append(cmds, clearCmd)
 	}
-	return tickCmd
+	if prepCmd := m.prepareTransitionOverlaysCmd(gen); prepCmd != nil {
+		cmds = append(cmds, prepCmd)
+	}
+	cmds = append(cmds, tea.Tick(interval, func(time.Time) tea.Msg {
+		return TransitionTickMsg{Gen: gen}
+	}))
+	return tea.Batch(cmds...)
 }
 
 func (m *Model) stepNextSlide() tea.Cmd {

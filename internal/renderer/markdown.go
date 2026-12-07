@@ -65,6 +65,7 @@ type MarkdownRenderer struct {
 	fragmentSeen         int
 	matchHeadingImageBox bool
 	placeholderImages    bool
+	blankHeadingImages   bool
 	fitHeadings          map[int]bool
 	headingIdx           int
 	subMode              bool
@@ -111,6 +112,12 @@ func (r *MarkdownRenderer) SetMatchHeadingImageBox(match bool) {
 // to box-matched text during cell-only transitions so all pixel-layer images fade in uniformly.
 func (r *MarkdownRenderer) SetPlaceholderImages(enable bool) {
 	r.placeholderImages = enable
+}
+
+// SetBlankHeadingImages reserves exact blank vertical space for vector heading images during
+// fade transitions so headings do not flash as plain text right before fading in as vector images.
+func (r *MarkdownRenderer) SetBlankHeadingImages(enable bool) {
+	r.blankHeadingImages = enable
 }
 
 // SetFitHeadings specifies which 0-based headings in the slide carry Marp's <!-- fit --> directive.
@@ -252,6 +259,16 @@ func (r *MarkdownRenderer) renderHeading(h *ast.Heading) string {
 	}
 
 	centered := r.isLead || r.isUncover || isFit
+
+	// During fade transitions, reserve blank layout space for headings that will fade in as vector images
+	// so there is no abrupt text -> blank -> image flash.
+	if r.blankHeadingImages && IsHeadingImageEnabled() && r.imgRenderer != nil && r.imgRenderer.IsOverlayProtocol() && (h.Level <= 3 || isFit) {
+		if _, fullText := cleanHeadingSpans(r.extractHeadingSpans(h, false)); fullText != "" {
+			targetH := headingCellHeight(h.Level, r.width, r.height)
+			blank := formatOverlayBlock("\x1b[0m", 0, targetH)
+			return r.decorateHeading(h.Level, blank, lipgloss.Width(text)+2, centered, accentColor, ruleColor)
+		}
+	}
 
 	// When a pixel-layer graphics protocol (Sixel, Kitty/Ghostty, iTerm2) is active,
 	// automatically render enlarged vector font headings for slide titles (H1-H3, or any <!-- fit --> heading)
